@@ -60,6 +60,7 @@ class RequestedEffect(str, Enum):
             "read_file": cls.READ_WORKSPACE.value,
             "list_files": cls.READ_WORKSPACE.value,
             "grep": cls.READ_WORKSPACE.value,
+            "find_definition": cls.READ_WORKSPACE.value,
             "write": cls.MUTATE_WORKSPACE.value,
             "mutate": cls.MUTATE_WORKSPACE.value,
             "write_workspace": cls.MUTATE_WORKSPACE.value,

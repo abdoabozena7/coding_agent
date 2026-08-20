@@ -17,6 +17,7 @@ from . import (
     browser_screenshot,
     browser_session,
     edit_file,
+    find_definition,
     grep,
     inspect_preview,
     inspect_images,
@@ -72,6 +73,7 @@ TOOL_SPECS = (
     _spec(read_file, "low", "read", paths=("path",)),
     _spec(list_files, "low", "read", paths=("path",)),
     _spec(grep, "low", "read", paths=("path",)),
+    _spec(find_definition, "low", "read", paths=("path",)),
     _spec(inspect_images, "low", "read", capability="vision"),
     _spec(browser_open, "high", "preview", paths=("path",), lifecycle="managed", capability="browser"),
     _spec(browser_inspect, "low", "preview", lifecycle="managed", capability="browser"),
@@ -98,7 +100,7 @@ TOOL_SPECS = (
 
 # Backward-compatible module list plus a central metadata registry.
 TOOLS = [
-    read_file, list_files, grep, inspect_images,
+    read_file, list_files, grep, find_definition, inspect_images,
     browser_open, browser_inspect, browser_act, browser_screenshot, browser_close,
     publish_output, write_file, edit_file, apply_patch,
     materialize_artifact, run_bash, run_command, install_dependencies,
@@ -225,6 +227,10 @@ def register_output_publisher(workspace: str | Path, publisher: Any) -> None:
     publish_output.register_provider(workspace, publisher)
 
 
+def register_repository_index(workspace: str | Path, index: Any) -> None:
+    find_definition.register_index(workspace, index)
+
+
 def shutdown_workspace_resources(workspace: str | Path) -> None:
     process_manager.shutdown_workspace(workspace)
     browser_session.shutdown_workspace(workspace)
@@ -232,6 +238,7 @@ def shutdown_workspace_resources(workspace: str | Path) -> None:
     materialize_artifact.unregister_provider(workspace)
     inspect_images.unregister_evaluator(workspace)
     publish_output.unregister_provider(workspace)
+    find_definition.unregister_index(workspace)
 
 
 def requires_approval(name: str, args: dict | None = None) -> bool:
@@ -282,15 +289,26 @@ def run_tool_detailed(name: str, args: dict) -> ToolExecutionResult:
         validated = validate_tool_arguments(spec.schema, args)
         result = spec.runner(**validated)
         if isinstance(result, ToolExecutionResult):
-            return result
-        if not isinstance(result, str):
+            exec_result = result
+        elif not isinstance(result, str):
             return ToolExecutionResult(False, "Error: tool returned an invalid result", error_code="invalid_result")
-        paths = tuple(
-            str(validated.get(field, "")).strip()
-            for field in spec.path_fields
-            if str(validated.get(field, "")).strip() not in {"", "."}
-        )
-        return ToolExecutionResult.from_output(result, changed_paths=paths if spec.mutates_workspace else ())
+        else:
+            paths = tuple(
+                str(validated.get(field, "")).strip()
+                for field in spec.path_fields
+                if str(validated.get(field, "")).strip() not in {"", "."}
+            )
+            exec_result = ToolExecutionResult.from_output(result, changed_paths=paths if spec.mutates_workspace else ())
+        if exec_result.ok and spec.mutates_workspace and exec_result.changed_paths:
+            try:
+                workspace = get_workspace()
+                index = find_definition._INDEXES.get(str(workspace))
+                if index is not None:
+                    for changed_path in exec_result.changed_paths:
+                        index.update(changed_path)
+            except Exception:
+                pass
+        return exec_result
     except ToolArgumentError as e:
         return ToolExecutionResult(False, f"Error: invalid arguments: {e}", error_code="invalid_arguments")
     except ToolSecurityError as e:
@@ -307,5 +325,5 @@ __all__ = [
     "get_spec", "get_tool_context", "get_workspace", "mutation_footprint", "names", "requires_approval",
     "risk_map", "run_tool", "run_tool_detailed", "shutdown_workspace_resources",
     "workspace_context", "register_artifact_provider", "register_vision_evaluator",
-    "register_output_publisher",
+    "register_output_publisher", "register_repository_index",
 ]

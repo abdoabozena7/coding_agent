@@ -34,6 +34,8 @@ class IndexEntry:
     text: str
     confidence: float = 1.0
     provenance: str = "parser"
+    signature: str | None = None
+    docstring: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,7 +324,7 @@ class _DOMParser(HTMLParser):
 
 
 class RepositoryIndex:
-    _CACHE_VERSION = 3
+    _CACHE_VERSION = 4
     _CHUNK_LINES = 160
     _CHUNK_OVERLAP = 20
     _MAX_ENTRY_CHARS = 24_000
@@ -374,11 +376,17 @@ class RepositoryIndex:
             self.load_cache()
 
     def update(self, relative_path: str) -> tuple[IndexEntry, ...]:
+        path = (self.workspace / relative_path).resolve()
+        if not path.is_file():
+            self._remove_path(relative_path)
+            if self.cache_path is not None and not self._cache_save_suspended:
+                self.save_cache()
+            return ()
         analysis = self._analyze_file(relative_path)
         self._commit_analysis(*analysis)
         if self.cache_path is not None and not self._cache_save_suspended:
             self.save_cache()
-        return self.entries[relative_path]
+        return self.entries.get(relative_path, ())
 
     def _analyze_file(
         self,
@@ -454,7 +462,7 @@ class RepositoryIndex:
 
     @staticmethod
     def _entry_payload(item: IndexEntry) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "path": item.path,
             "kind": item.kind,
             "name": item.name,
@@ -465,6 +473,11 @@ class RepositoryIndex:
             "confidence": item.confidence,
             "provenance": item.provenance,
         }
+        if item.signature is not None:
+            payload["signature"] = item.signature
+        if item.docstring is not None:
+            payload["docstring"] = item.docstring
+        return payload
 
     @staticmethod
     def _entry_from_payload(value: Mapping[str, object]) -> IndexEntry:
@@ -478,6 +491,8 @@ class RepositoryIndex:
             str(value.get("text") or ""),
             float(value.get("confidence") or 1.0),
             str(value.get("provenance") or "parser"),
+            signature=str(value["signature"]) if value.get("signature") is not None else None,
+            docstring=str(value["docstring"]) if value.get("docstring") is not None else None,
         )
 
     @staticmethod
@@ -1023,6 +1038,23 @@ class RepositoryIndex:
         entries: list[IndexEntry] = []
         relations: list[CodeRelation] = []
 
+        def _extract_signature(node: ast.AST) -> str | None:
+            start = int(getattr(node, "lineno", 1) or 1)
+            if start > len(lines) or start < 1:
+                return None
+            body = getattr(node, "body", None)
+            body_start = int(getattr(body[0], "lineno", start) or start) if body else start
+            if body_start == start and body and hasattr(body[0], "col_offset") and int(body[0].col_offset) > 0:
+                header_text = lines[start - 1][:int(body[0].col_offset)]
+            else:
+                header_slice = lines[start - 1 : max(start, body_start)]
+                header_text = "\n".join(header_slice)
+            header_clean = " ".join(line.strip() for line in header_text.splitlines())
+            colon_idx = header_clean.rfind(":")
+            if colon_idx != -1:
+                header_clean = header_clean[: colon_idx + 1].strip()
+            return header_clean or None
+
         class Visitor(ast.NodeVisitor):
             def __init__(self) -> None:
                 self.stack: list[str] = []
@@ -1031,7 +1063,14 @@ class RepositoryIndex:
             def owner(self) -> str:
                 return ".".join(self.stack) if self.stack else "<module>"
 
-            def _entry(self, kind: str, name: str, node: ast.AST) -> None:
+            def _entry(
+                self,
+                kind: str,
+                name: str,
+                node: ast.AST,
+                signature: str | None = None,
+                docstring: str | None = None,
+            ) -> None:
                 start = int(getattr(node, "lineno", 1) or 1)
                 end = int(getattr(node, "end_lineno", start) or start)
                 entries.append(
@@ -1043,6 +1082,8 @@ class RepositoryIndex:
                         end,
                         digest,
                         RepositoryIndex._bounded_text("\n".join(lines[start - 1:end])) if start <= len(lines) else "",
+                        signature=signature,
+                        docstring=docstring,
                     )
                 )
 
@@ -1077,7 +1118,9 @@ class RepositoryIndex:
 
             def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
                 qualified = ".".join((*self.stack, node.name)) if self.stack else node.name
-                self._entry("py_class", qualified, node)
+                sig = _extract_signature(node)
+                doc = ast.get_docstring(node)
+                self._entry("py_class", qualified, node, signature=sig, docstring=doc)
                 self._relation("owns", self.owner, qualified, node)
                 self.stack.append(node.name)
                 self.generic_visit(node)
@@ -1092,7 +1135,9 @@ class RepositoryIndex:
             def _function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
                 qualified = ".".join((*self.stack, node.name)) if self.stack else node.name
                 kind = "py_method" if self.stack else "py_function"
-                self._entry(kind, qualified, node)
+                sig = _extract_signature(node)
+                doc = ast.get_docstring(node)
+                self._entry(kind, qualified, node, signature=sig, docstring=doc)
                 self._relation("owns", self.owner, qualified, node)
                 for decorator in node.decorator_list:
                     route_name = RepositoryIndex._call_name(decorator)

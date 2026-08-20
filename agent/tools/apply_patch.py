@@ -15,6 +15,7 @@ from ._security import (
     reject_sensitive_path,
     resolve_workspace_path,
 )
+from ._types import ToolExecutionResult
 
 
 # Applying an in-scope patch is a normal workspace mutation. The harness still
@@ -379,6 +380,10 @@ def run(patch: str, base_path: str = ".") -> str:
                     atomic_write_bytes(path, previous, overwrite=True)
             raise
         changed = ", ".join(display_path(path) for path in replacements)
-        return f"Applied patch to {len(replacements)} file(s): {changed}"
+        return ToolExecutionResult(
+            True,
+            f"Applied patch to {len(replacements)} file(s): {changed}",
+            changed_paths=tuple(display_path(path) for path in replacements),
+        )
     except (OSError, UnicodeError, ValueError) as exc:
         return f"Error: patch could not be applied: {exc}"

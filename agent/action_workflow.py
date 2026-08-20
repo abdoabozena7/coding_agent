@@ -565,7 +565,7 @@ class ActionExecutionCoordinatorV1:
         if not self.active:
             return frozenset(base)
         phase = self.phase
-        read_tools = {"list_files", "read_file", "grep"}
+        read_tools = {"list_files", "read_file", "grep", "find_definition"}
         lifecycle = {"poll_process", "read_process_output", "stop_process"}
         mutation_tools: set[str] = set()
         if "write" in self.requested_effects:
@@ -578,7 +578,7 @@ class ActionExecutionCoordinatorV1:
                 "install_dependencies", "run_command", "run_bash", "start_process"
             }
         elif phase is ActionWorkflowPhase.INSPECT_STARTUP:
-            wanted = {"read_file", "grep"} | mutation_tools
+            wanted = {"read_file", "grep", "find_definition"} | mutation_tools
         elif phase is ActionWorkflowPhase.START_RUNTIME:
             wanted = lifecycle | mutation_tools | {
                 "install_dependencies", "start_process"

@@ -682,6 +682,7 @@ class AgentRuntime:
         tools.register_artifact_provider(self.workspace, self.store.get_chat_artifact)
         tools.register_vision_evaluator(self.workspace, self._evaluate_images_with_provider)
         tools.register_output_publisher(self.workspace, self._publish_output_tool)
+        tools.register_repository_index(self.workspace, self.repository_index)
         tools.configure_workspace(self.workspace)
         self._model_lifecycle_unsubscribe = self.events.subscribe(
             self._on_model_lifecycle_event
@@ -15014,14 +15015,18 @@ class AgentRuntime:
                     entity_type="change_set", entity_id=change_set["id"],
                     payload={"task_id": task_id, "files": change_set["changed_files"], "mutation_sequence": sequence},
                 )
+                files_to_refresh = list(change_set.get("changed_files", ()))
                 path_value = str(args.get("path", "")).strip()
-                if path_value:
-                    candidate = (self.workspace / path_value).resolve(strict=False)
-                    if candidate.is_file() and candidate.is_relative_to(self.workspace):
-                        indexed = self.repository_index.update(candidate.relative_to(self.workspace).as_posix())
+                if path_value and path_value not in files_to_refresh:
+                    files_to_refresh.append(path_value)
+                for changed_file in files_to_refresh:
+                    candidate = (self.workspace / changed_file).resolve(strict=False)
+                    if candidate.is_relative_to(self.workspace):
+                        rel_file = candidate.relative_to(self.workspace).as_posix()
+                        indexed = self.repository_index.update(rel_file)
                         self.refresh_project_profile_if_stale()
                         snapshot = {
-                            candidate.relative_to(self.workspace).as_posix(): [
+                            rel_file: [
                                 {
                                     "kind": item.kind, "name": item.name, "start": item.start,
                                     "end": item.end, "file_hash": item.file_hash,
@@ -15035,7 +15040,7 @@ class AgentRuntime:
                         self.store.update_goal_metadata(goal.id, artifact_index=previous)
                         self.store.append_event(
                             "artifact_index.updated", goal_id=goal.id,
-                            payload={"path": path_value, "entries": len(indexed), "file_hash": indexed[0].file_hash},
+                            payload={"path": rel_file, "entries": len(indexed), "file_hash": indexed[0].file_hash if indexed else ""},
                         )
             if terminal == "completed" and actor != "planner":
                 evidence_data: dict[str, Any] = {
@@ -19628,6 +19633,11 @@ class AgentRuntime:
                 if workspace_before.get(path) != workspace_after.get(path)
             )
         changed = tuple(dict.fromkeys(changed_list))
+        if result.ok and changed:
+            for changed_path in changed:
+                candidate = (self.workspace / changed_path).resolve(strict=False)
+                if candidate.is_relative_to(self.workspace):
+                    self.repository_index.update(candidate.relative_to(self.workspace).as_posix())
         self.store.complete_session_action(
             action_id,
             redact_text(result.output, 2_000),

@@ -103,6 +103,7 @@ class RequestedEffectV2(str, Enum):
             "read_file": "read",
             "list_files": "read",
             "grep": "read",
+            "find_definition": "read",
             "write_workspace": "write",
             "write_file": "write",
             "edit_file": "write",

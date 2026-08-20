@@ -25,7 +25,7 @@ class ActionPolicyDecision:
 
 _READ_TOOLS = frozenset(
     {
-        "read_file", "list_files", "grep", "poll_process", "read_process_output",
+        "read_file", "list_files", "grep", "find_definition", "poll_process", "read_process_output",
         "inspect_preview", "inspect_images", "browser_inspect", "browser_screenshot",
         "browser_close", "publish_output",
     }
