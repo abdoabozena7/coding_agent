@@ -173,6 +173,7 @@ from .orchestration import (
     evidence_novelty,
 )
 from .repository_index import OllamaEmbeddingProvider, RepositoryIndex
+from .project_profile import ProjectInspector, ProjectProfileV1
 from .diagnostics import ErrorSignature, FailureDomain, normalize_error_message
 from .version_control import GitProtectionManager, VersionControlError
 from .local_provider import (
@@ -584,6 +585,8 @@ class AgentRuntime:
             cache_path=repository_cache_path,
             autoload_cache=False,
         )
+        self.project_inspector = ProjectInspector(self.workspace)
+        self.project_profile = self.project_inspector.inspect()
         self.repository_index_warmup_error = ""
         if repository_cache_path.is_file():
             try:
@@ -3198,10 +3201,20 @@ class AgentRuntime:
             if not str(item.get("answer") or "").strip()
         )
 
+    def refresh_project_profile_if_stale(self) -> ProjectProfileV1:
+        if getattr(self, "project_inspector", None) is not None:
+            if self.project_inspector.is_stale(getattr(self, "project_profile", None)):
+                self.project_profile = self.project_inspector.inspect()
+        return getattr(self, "project_profile", None)
+
     def _intake_project_manifest_facts(self) -> tuple[str, ...]:
-        """Read bounded, deterministic project entry-point facts visibly."""
+        """Read bounded, deterministic project entry-point and profile facts visibly."""
 
         facts: list[str] = []
+        profile = self.refresh_project_profile_if_stale()
+        if profile is not None:
+            facts.extend(profile.compact_summary())
+
         for relative in ("package.json", "pyproject.toml", "requirements.txt", "README.md"):
             path = self.workspace / relative
             if not path.is_file():
@@ -3305,7 +3318,7 @@ class AgentRuntime:
                 waiting_on="harness",
             )
             facts.append(fact)
-        return tuple(facts)
+        return tuple(dict.fromkeys(facts))
 
     def _intake_repository_facts(self, query: str) -> tuple[str, ...]:
         """Return a small provenance-bearing slice before asking the user."""
@@ -8144,7 +8157,7 @@ class AgentRuntime:
                     actor="semantic-router",
                     step=step,
                     stream_text=False,
-                    require_tool_call=True,
+                    require_tool_call=False,
                     normalization_context={"exact_latest_user_input": original},
                 )
             except ProviderUnavailableError as exc:
@@ -8514,7 +8527,7 @@ class AgentRuntime:
                         actor="semantic-goal-intake",
                         step=step,
                         stream_text=False,
-                        require_tool_call=True,
+                        require_tool_call=False,
                     )
                 except ProviderUnavailableError as exc:
                     pending.update({
@@ -8570,8 +8583,9 @@ class AgentRuntime:
                     structural_error = "submit_goal_intake arguments must be an object"
                 if structural_error:
                     schema_repairs += 1
-                    response_fingerprint = str(
-                        transport_diagnostic.get("input_fingerprint") or ""
+                    response_fingerprint = (
+                        str(transport_diagnostic.get("input_fingerprint") or "").strip()
+                        or hashlib.sha256(str(turn.text or "").encode("utf-8", errors="replace")).hexdigest()
                     )
                     repeated_fingerprint = bool(
                         response_fingerprint
@@ -15005,6 +15019,7 @@ class AgentRuntime:
                     candidate = (self.workspace / path_value).resolve(strict=False)
                     if candidate.is_file() and candidate.is_relative_to(self.workspace):
                         indexed = self.repository_index.update(candidate.relative_to(self.workspace).as_posix())
+                        self.refresh_project_profile_if_stale()
                         snapshot = {
                             candidate.relative_to(self.workspace).as_posix(): [
                                 {

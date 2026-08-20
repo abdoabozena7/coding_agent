@@ -20,6 +20,8 @@ from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .project_profile import WORKSPACE_SKIP_DIRS
+
 
 @dataclass(frozen=True, slots=True)
 class IndexEntry:
@@ -340,31 +342,7 @@ class RepositoryIndex:
         ".py", ".html", ".htm", ".js", ".jsx", ".mjs", ".cjs",
         ".ts", ".tsx", ".css", ".json",
     }
-    _SKIP_DIRS = {
-        ".git",
-        ".hg",
-        ".svn",
-        ".venv",
-        "venv",
-        "env",
-        "__pycache__",
-        "node_modules",
-        # Generated dependency/build trees are not repository source.  They
-        # must be pruned before traversal rather than filtered after rglob has
-        # already walked them; otherwise a normal Node project can spend
-        # minutes here before the first provider request is even created.
-        "dist",
-        "build",
-        "coverage",
-        ".next",
-        ".nuxt",
-        ".svelte-kit",
-        ".turbo",
-        "out",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".coding-agent",
-    }
+    _SKIP_DIRS = WORKSPACE_SKIP_DIRS
 
     def __init__(
         self,

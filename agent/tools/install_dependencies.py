@@ -10,6 +10,7 @@ import subprocess
 import sys
 from typing import Any, Mapping
 
+from ..project_profile import MANIFESTS_BY_MANAGER, WORKSPACE_SKIP_DIRS
 from ._security import get_workspace, resolve_workspace_path, safe_os_error
 from .run_bash import _scrubbed_environment
 
@@ -17,18 +18,7 @@ from .run_bash import _scrubbed_environment
 REQUIRES_APPROVAL = True
 MAX_OUTPUT = 20_000
 _CONSERVATIVE_PYTHON_MINORS = ((3, 12), (3, 11), (3, 10))
-_DISCOVERY_EXCLUDES = {
-    ".git", ".coding-agent", ".venv", "node_modules", "dist", "build",
-    "coverage", "vendor", "output", "target", "__pycache__",
-}
-_MANIFESTS_BY_MANAGER = {
-    "uv": ("uv.lock",),
-    "poetry": ("poetry.lock",),
-    "pip": ("requirements.txt", "pyproject.toml"),
-    "npm": ("package.json",),
-    "pnpm": ("pnpm-lock.yaml", "package.json"),
-    "yarn": ("yarn.lock", "package.json"),
-}
+_DISCOVERY_EXCLUDES = WORKSPACE_SKIP_DIRS
 
 SCHEMA = {
     "type": "function",
@@ -140,7 +130,7 @@ def _select(directory: Path, requested: str) -> tuple[str, list[str]]:
     ]
     if requested != "auto":
         selected = next((item for item in candidates if item[0] == requested), None)
-        manifests = _MANIFESTS_BY_MANAGER.get(requested, ())
+        manifests = MANIFESTS_BY_MANAGER.get(requested, ())
         has_manifest = any((directory / name).is_file() for name in manifests)
         executable_available = (
             True if requested == "pip"
@@ -163,7 +153,7 @@ def _select(directory: Path, requested: str) -> tuple[str, list[str]]:
         if selected is None:
             declared = [
                 manager_name
-                for manager_name, manifests in _MANIFESTS_BY_MANAGER.items()
+                for manager_name, manifests in MANIFESTS_BY_MANAGER.items()
                 if any((directory / name).is_file() for name in manifests)
             ]
             if declared:
@@ -212,9 +202,9 @@ def dependency_directories(
     root = Path(workspace).resolve(strict=False)
     requested = str(manager or "auto").strip().casefold()
     wanted = (
-        tuple({name for values in _MANIFESTS_BY_MANAGER.values() for name in values})
+        tuple({name for values in MANIFESTS_BY_MANAGER.values() for name in values})
         if requested == "auto"
-        else _MANIFESTS_BY_MANAGER.get(requested, ())
+        else MANIFESTS_BY_MANAGER.get(requested, ())
     )
     if not wanted or not root.is_dir():
         return ()
@@ -322,8 +312,8 @@ def run(directory: str = ".", manager: str = "auto", timeout_seconds: int = 1200
             raise ValueError("dependency directory must be a directory")
         candidates = dependency_directories(root, manager)
         if not any((root / name).is_file() for name in (
-            tuple({item for values in _MANIFESTS_BY_MANAGER.values() for item in values})
-            if manager == "auto" else _MANIFESTS_BY_MANAGER.get(manager, ())
+            tuple({item for values in MANIFESTS_BY_MANAGER.values() for item in values})
+            if manager == "auto" else MANIFESTS_BY_MANAGER.get(manager, ())
         )):
             if len(candidates) == 1:
                 root = (root / candidates[0]).resolve(strict=True)
