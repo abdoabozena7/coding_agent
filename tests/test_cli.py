@@ -2456,8 +2456,10 @@ class CLITests(unittest.TestCase):
         self.assertIn("npm install package-x", request.message)
         self.assertIn("allow_session", [item.key for item in request.options])
         session_option = next(item for item in request.options if item.key == "allow_session")
-        self.assertEqual(session_option.label, "Always allow dangerous command")
-        self.assertIn("only in the dangerous command group", session_option.description)
+        # ``allow_session`` is the explicit wildcard grant for later tool actions.
+        # Full access is broader: it also handles bounded questions and retries.
+        self.assertEqual(session_option.label, "Always allow this session")
+        self.assertIn("until this session ends", session_option.description)
         self.assertIn("/access full", session_option.description)
         primary = [item.key for item in request.options if item.primary]
         self.assertEqual(primary, ["deny"])
