@@ -189,7 +189,12 @@ class QualityCycleV1:
             raise DomainError("QualityCycleV1 requires version 1, an attempt, and approach fingerprint")
 
 
-def completion_blockers(change_sets: list[ChangeSetV1], findings: list[QualityFindingV1]) -> tuple[str, ...]:
+def completion_blockers(
+    change_sets: list[ChangeSetV1],
+    findings: list[QualityFindingV1],
+    *,
+    workspace: Any = None,
+) -> tuple[str, ...]:
     blockers: list[str] = []
     for item in change_sets:
         if item.status is not ChangeSetStatus.INTEGRATED:
@@ -197,6 +202,15 @@ def completion_blockers(change_sets: list[ChangeSetV1], findings: list[QualityFi
     for item in findings:
         if item.severity.blocks_completion and item.status is not FindingStatus.RESOLVED:
             blockers.append(f"{item.severity.value} finding {item.id} remains {item.status.value}")
+    all_receipts = [
+        receipt
+        for item in change_sets
+        for receipt in item.metadata.get("validation_receipts", ())
+    ]
+    if all_receipts:
+        from .source_validation import validation_completion_blockers
+        val_blockers = validation_completion_blockers(all_receipts, workspace=workspace)
+        blockers.extend(val_blockers)
     return tuple(blockers)
 
 

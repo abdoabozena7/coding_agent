@@ -10574,6 +10574,7 @@ class UltraSession:
         if call.name not in allowed:
             return f"Error: role {request.role.value} cannot use {call.name}"
         args = dict(call.args) if isinstance(call.args, dict) else {}
+        tool_val_receipts: list[dict[str, Any]] = []
         # ``.`` is a valid directory scope in a task contract, but not a
         # valid file target. Small/local models often copy that scope into
         # ``read_file`` verbatim. Normalize the harmless inspection instead
@@ -10959,7 +10960,13 @@ class UltraSession:
                             ),
                         )
                 else:
-                    result = tools.run_tool(call.name, args)
+                    detailed = tools.run_tool_detailed(call.name, args)
+                    result = detailed.output
+                    tool_val_receipts = [
+                        {**dict(receipt), "action_id": action_id}
+                        for receipt in dict(detailed.data).get("validation_receipts", ())
+                        if isinstance(receipt, Mapping)
+                    ]
             if (
                 call.name == "read_file"
                 and str(result).startswith("Error:")
@@ -11075,6 +11082,33 @@ class UltraSession:
                 parent_id=request.node_id or request.phase,
             )
             combined_files = tuple(dict.fromkeys((*change_set.changed_files, *changed_files)))
+            already_validated = {
+                str(r.get("path") or "")
+                for r in tool_val_receipts
+                if isinstance(r, Mapping) and str(r.get("path") or "")
+            }
+            missing_paths = [p for p in changed_files if p not in already_validated]
+            val_receipts = ()
+            if missing_paths:
+                try:
+                    from .source_validation import validate_source_paths
+                    val_receipts = validate_source_paths(self.workspace, missing_paths, action_id=action_id)
+                except Exception as exc:
+                    from .source_validation import ValidationReceiptV1, ValidationStatus
+                    val_receipts = tuple(
+                        ValidationReceiptV1(
+                            path=p,
+                            validator="harness",
+                            status=ValidationStatus.UNAVAILABLE,
+                            diagnostic_code="validator.unavailable",
+                            message=f"Validation harness failure: {exc}"[:500],
+                            action_id=action_id,
+                        )
+                        for p in missing_paths
+                    )
+            serialized_val_receipts = list(tool_val_receipts) + [r.to_dict() for r in val_receipts]
+            existing_receipts = list(change_set.metadata.get("validation_receipts", ()))
+            existing_receipts.extend(serialized_val_receipts)
             change_set = replace(
                 change_set,
                 changed_files=combined_files,
@@ -11083,6 +11117,7 @@ class UltraSession:
                 diff=(change_set.diff + ("\n" if change_set.diff and diff else "") + diff),
                 mutation_commands=tuple(dict.fromkeys((*change_set.mutation_commands, str(args.get("command", call.name))))),
                 shell_created_files=tuple(dict.fromkeys((*change_set.shell_created_files, *shell_created))),
+                metadata={**dict(change_set.metadata), "validation_receipts": existing_receipts},
                 updated_at=utc_now(),
             )
             self.store.save_change_set(change_set)
@@ -11093,8 +11128,27 @@ class UltraSession:
                 command=str(args.get("command", "")) or None,
                 pre_hash=pre_hash,
                 post_hash=_hash_file(self.workspace, path) if path else None,
-                metadata={"action_id": action_id, "changed_files": list(changed_files)},
+                metadata={"action_id": action_id, "changed_files": list(changed_files), "validation_receipts": serialized_val_receipts},
             )
+            if serialized_val_receipts:
+                self.events.publish(
+                    "source_validation.completed",
+                    "Source validation completed for changed files.",
+                    action_id=action_id,
+                    change_set_id=change_set.id,
+                    receipts=serialized_val_receipts,
+                )
+                self.store.append_event(
+                    "source_validation.completed",
+                    goal_id=self.goal_id,
+                    entity_type="action",
+                    entity_id=action_id,
+                    payload={
+                        "action_id": action_id,
+                        "change_set_id": change_set.id,
+                        "receipts": serialized_val_receipts,
+                    },
+                )
         if (
             call.name in _WRITE_TOOLS
             and not result.startswith("Error:")
@@ -12842,15 +12896,24 @@ class UltraSession:
                         item for item in change_sets
                         if item.status not in {ChangeSetStatus.APPROVED, ChangeSetStatus.INTEGRATED}
                     ]
-                    if blocking_findings or unreviewed:
+                    from .source_validation import validation_completion_blockers
+                    all_receipts = [
+                        receipt
+                        for cs in change_sets
+                        for receipt in cs.metadata.get("validation_receipts", ())
+                    ]
+                    val_blockers = validation_completion_blockers(all_receipts, workspace=self.workspace)
+                    if blocking_findings or unreviewed or val_blockers:
                         details = []
                         if blocking_findings:
                             details.append(f"{len(blocking_findings)} blocking quality finding(s)")
                         if unreviewed:
                             details.append(f"{len(unreviewed)} unreviewed Change Set(s)")
+                        if val_blockers:
+                            details.extend(val_blockers)
                         if goal.status is GoalStatus.RUNNING:
                             self._rollback_rejected_changes(
-                                "Ultra completion was rejected because findings or Change Sets remain open."
+                                "Ultra completion was rejected because findings, validation errors, or Change Sets remain open."
                             )
                             self.store.transition_goal(
                                 self.goal_id,

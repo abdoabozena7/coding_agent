@@ -308,6 +308,40 @@ def run_tool_detailed(name: str, args: dict) -> ToolExecutionResult:
                         index.update(changed_path)
             except Exception:
                 pass
+            try:
+                workspace = get_workspace()
+                from ..source_validation import (
+                    format_validation_summary,
+                    validate_source_paths,
+                )
+                receipts = validate_source_paths(workspace, exec_result.changed_paths)
+            except Exception as exc:
+                from ..source_validation import ValidationReceiptV1, ValidationStatus
+                receipts = tuple(
+                    ValidationReceiptV1(
+                        path=p,
+                        validator="harness",
+                        status=ValidationStatus.UNAVAILABLE,
+                        diagnostic_code="validator.unavailable",
+                        message=f"Validation harness failure: {exc}"[:500],
+                    )
+                    for p in exec_result.changed_paths
+                )
+            if receipts:
+                from ..source_validation import format_validation_summary
+                summary = format_validation_summary(receipts)
+                combined_output = exec_result.output
+                if summary:
+                    combined_output = f"{combined_output}\n\n{summary}"
+                updated_data = dict(exec_result.data)
+                updated_data["validation_receipts"] = [r.to_dict() for r in receipts]
+                exec_result = ToolExecutionResult(
+                    exec_result.ok,
+                    combined_output,
+                    data=updated_data,
+                    changed_paths=exec_result.changed_paths,
+                    error_code=exec_result.error_code,
+                )
         return exec_result
     except ToolArgumentError as e:
         return ToolExecutionResult(False, f"Error: invalid arguments: {e}", error_code="invalid_arguments")

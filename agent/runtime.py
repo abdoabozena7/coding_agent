@@ -79,6 +79,7 @@ from .intake import (
     normalize_questions,
 )
 from .learning import GlobalLessonStore, LearnedLessonV1
+from .model_catalog import ExecutionClass, ModelDescriptor
 from .models import (
     CompletionDisposition,
     Delegation,
@@ -184,12 +185,7 @@ from .local_provider import (
 )
 from .model_status import classify_model_failure, model_status_for
 from .ultra_models import normalize_contract_path
-
-try:
-    from .model_catalog import ExecutionClass, ModelDescriptor
-    from .sandbox import AccessLevel, PermissionAdapter
-except ImportError:  # pragma: no cover - direct-script compatibility
-    ExecutionClass = ModelDescriptor = AccessLevel = PermissionAdapter = Any  # type: ignore
+from .sandbox import AccessLevel, PermissionAdapter
 
 
 ApprovalCallback = Callable[[str, dict[str, Any], str], Any]
@@ -14832,6 +14828,7 @@ class AgentRuntime:
                 goal_id=goal.id,
                 task_id=task_id or "unassigned",
             ):
+                tool_val_receipts: list[dict[str, Any]] = []
                 if call.name in {"run_bash", "run_command"} and self.permission_adapter is not None:
                     shell_command = str(args.get("command", ""))
                     if (
@@ -14848,7 +14845,13 @@ class AgentRuntime:
                         ),
                     )
                 else:
-                    raw_result = tools.run_tool(call.name, args)
+                    tool_detailed = tools.run_tool_detailed(call.name, args)
+                    raw_result = tool_detailed.output
+                    tool_val_receipts = [
+                        {**dict(receipt), "action_id": action_id}
+                        for receipt in dict(tool_detailed.data).get("validation_receipts", ())
+                        if isinstance(receipt, Mapping)
+                    ]
             result = redact_text(raw_result, 50_000)
             if call.name == "preview_html" and not result.startswith("Error:"):
                 try:
@@ -14988,6 +14991,32 @@ class AgentRuntime:
                     "integration_status": "pending",
                     "mutation_sequence": sequence,
                 }
+                already_validated = {
+                    str(r.get("path") or "")
+                    for r in tool_val_receipts
+                    if isinstance(r, Mapping) and str(r.get("path") or "")
+                }
+                missing_paths = [p for p in actual_changed_files if p not in already_validated]
+                new_receipts = ()
+                if missing_paths:
+                    try:
+                        from .source_validation import validate_source_paths
+                        new_receipts = validate_source_paths(self.workspace, missing_paths, action_id=action_id)
+                    except Exception as exc:
+                        from .source_validation import ValidationReceiptV1, ValidationStatus
+                        new_receipts = tuple(
+                            ValidationReceiptV1(
+                                path=p,
+                                validator="harness",
+                                status=ValidationStatus.UNAVAILABLE,
+                                diagnostic_code="validator.unavailable",
+                                message=f"Validation harness failure: {exc}"[:500],
+                                action_id=action_id,
+                            )
+                            for p in missing_paths
+                        )
+                all_val_receipts = list(tool_val_receipts) + [r.to_dict() for r in new_receipts]
+                change_set["validation_receipts"] = all_val_receipts
                 changes.append(change_set)
                 successful_strategy = StrategyAttemptV1(
                     task_id=task_id or "unassigned",
@@ -15015,6 +15044,26 @@ class AgentRuntime:
                     entity_type="change_set", entity_id=change_set["id"],
                     payload={"task_id": task_id, "files": change_set["changed_files"], "mutation_sequence": sequence},
                 )
+                if all_val_receipts:
+                    self.events.publish(
+                        "source_validation.completed",
+                        "Source validation completed for changed files.",
+                        goal_id=goal.id,
+                        action_id=action_id,
+                        change_set_id=change_set["id"],
+                        receipts=all_val_receipts,
+                    )
+                    self.store.append_event(
+                        "source_validation.completed",
+                        goal_id=goal.id,
+                        entity_type="action",
+                        entity_id=action_id,
+                        payload={
+                            "action_id": action_id,
+                            "change_set_id": change_set["id"],
+                            "receipts": all_val_receipts,
+                        },
+                    )
                 files_to_refresh = list(change_set.get("changed_files", ()))
                 path_value = str(args.get("path", "")).strip()
                 if path_value and path_value not in files_to_refresh:
@@ -16940,6 +16989,18 @@ class AgentRuntime:
         )
         if visual_blocker:
             return visual_blocker
+        change_sets = goal.metadata.get("goal_change_sets", ())
+        all_receipts = [
+            r
+            for cs in change_sets
+            if isinstance(cs, Mapping)
+            for r in cs.get("validation_receipts", ())
+        ]
+        if all_receipts:
+            from .source_validation import validation_completion_blockers
+            val_blockers = validation_completion_blockers(all_receipts, workspace=self.workspace)
+            if val_blockers:
+                return val_blockers[0]
         return None
 
     def _visual_operational_checks(
