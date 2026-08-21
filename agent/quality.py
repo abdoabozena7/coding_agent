@@ -211,6 +211,14 @@ def completion_blockers(
         from .source_validation import validation_completion_blockers
         val_blockers = validation_completion_blockers(all_receipts, workspace=workspace)
         blockers.extend(val_blockers)
+    test_receipts = [
+        receipt
+        for item in change_sets
+        for receipt in item.metadata.get("test_run_receipts", ())
+    ]
+    if test_receipts:
+        from .test_runs import completion_blockers_for_test_runs
+        blockers.extend(completion_blockers_for_test_runs(test_receipts))
     return tuple(blockers)
 
 

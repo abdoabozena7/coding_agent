@@ -421,6 +421,45 @@ def _tester_command_receipt(
     exit-code receipt.
     """
 
+    if call.name == "run_tests":
+        try:
+            typed = json.loads(str(result or ""))
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(typed, Mapping) or typed.get("framework") != "pytest":
+            return None
+        passed = bool(
+            typed.get("passed") is True
+            and typed.get("status") == "passed"
+            and typed.get("exit_code") == 0
+            and not typed.get("timed_out")
+            and not typed.get("parser_error")
+        )
+        result_record = dict(typed)
+        finding = "" if passed else (
+            f"Structured pytest verification was {typed.get('status') or 'invalid'}."
+        )
+        return AgentResponse.from_mapping(
+            {
+                "payload": {
+                    "passed": passed,
+                    "success": passed,
+                    "issues": [] if passed else [finding],
+                    "findings": [] if passed else [finding],
+                    "test_results": [result_record],
+                    "evidence": [{"kind": "test_run_receipt", **result_record}],
+                },
+                "summary": "Structured pytest verification passed." if passed else finding,
+                "reasoning_summary": (
+                    "Verdict derived from TestRunReceiptV1; no model-authored "
+                    "completion claim was used."
+                ),
+            },
+            node_id=node_id,
+            provider="harness",
+            model="test-run-receipt-v1",
+            usage=dict(usage or {}),
+        )
     if call.name not in {"run_bash", "run_command"}:
         return None
     command = str(call.args.get("command") or "").strip()
@@ -1542,7 +1581,7 @@ class WorkspaceUltraAgent:
             # model proposes the otherwise-safe ``cd dir && verifier`` form.
             # The tester command validator still rejects every non-verifier
             # command before either executor can be reached.
-            return _READ_TOOLS | {"run_bash", "run_command", "preview_html"}
+            return _READ_TOOLS | {"run_bash", "run_command", "run_tests", "preview_html"}
         if self.role is AgentRole.RESEARCHER:
             return _READ_TOOLS | {"run_bash", "preview_html"}
         return _READ_TOOLS
@@ -3093,6 +3132,26 @@ class WorkspaceUltraAgent:
             and not request.task.get("component_assembler")
         )
         allowed_tools = self._allowed_tools()
+        package_context = " ".join(
+            (
+                str(harness_inspection or ""),
+                _json(request.task),
+                _json(request.context),
+            )
+        ).casefold()
+        python_dependency_detected = any(
+            marker in package_context
+            for marker in (
+                "pyproject.toml", "requirements.txt", "pipfile",
+                "poetry.lock", "uv.lock", "python dependency",
+            )
+        )
+        package_inspection_phase = any(
+            marker in str(request.phase).casefold()
+            for marker in ("implement", "test", "fix", "diagnos", "research")
+        )
+        if not (python_dependency_detected and package_inspection_phase):
+            allowed_tools = allowed_tools - {"inspect_package"}
         if request.phase not in _INSPECT_CHANGES_PHASES:
             allowed_tools = allowed_tools - {"inspect_changes"}
         if local_governed_mutation_phase and request.phase == InnerPhase.FIX.value:
@@ -12921,7 +12980,14 @@ class UltraSession:
                         for receipt in cs.metadata.get("validation_receipts", ())
                     ]
                     val_blockers = validation_completion_blockers(all_receipts, workspace=self.workspace)
-                    if blocking_findings or unreviewed or val_blockers:
+                    from .test_runs import completion_blockers_for_test_runs
+                    test_receipts = [
+                        receipt
+                        for cs in change_sets
+                        for receipt in cs.metadata.get("test_run_receipts", ())
+                    ]
+                    test_blockers = completion_blockers_for_test_runs(test_receipts)
+                    if blocking_findings or unreviewed or val_blockers or test_blockers:
                         details = []
                         if blocking_findings:
                             details.append(f"{len(blocking_findings)} blocking quality finding(s)")
@@ -12929,6 +12995,8 @@ class UltraSession:
                             details.append(f"{len(unreviewed)} unreviewed Change Set(s)")
                         if val_blockers:
                             details.extend(val_blockers)
+                        if test_blockers:
+                            details.extend(test_blockers)
                         if goal.status is GoalStatus.RUNNING:
                             self._rollback_rejected_changes(
                                 "Ultra completion was rejected because findings, validation errors, or Change Sets remain open."

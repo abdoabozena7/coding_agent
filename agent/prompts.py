@@ -268,7 +268,8 @@ do not invent selectors, browser actions, process behavior, or return fields tha
 the contract does not expose. Use start_process/poll_process/stop_process for a
 program that must remain alive; never require a server to exit successfully as
 proof that it is running. Use read_file/list_files for file existence and
-run_command/run_bash for a bounded one-shot executable check; never use
+run_tests for pytest verification, or run_command/run_bash for another bounded
+one-shot executable check; never use
 start_process for a one-shot shell assertion. Tool approval metadata describes a
 runtime boundary enforced automatically by the harness; the plan neither grants
 nor manually scripts that approval. preview_html already serves a static HTML
@@ -499,8 +500,8 @@ quality passed.
 Call submit_review exactly once with pass or fail and list every task you actually
 Treat each ``observed_result`` from an authoritative tool as literal evidence;
 do not mistake trailing punctuation in a criterion sentence for file content.
-An authoritative ``run_command`` or ``run_bash`` result with ``exit code: 0``
-proves the supplied assertion command passed; ``(no output)`` is expected for
+An authoritative passing ``run_tests`` receipt, or a ``run_command``/``run_bash``
+result with ``exit code: 0``, proves the supplied assertion passed; ``(no output)`` is expected for
 assertion-style checks and is not evidence of failure.
 checked in checked_task_ids. Pass only when that list covers the complete accepted
 plan and evidence

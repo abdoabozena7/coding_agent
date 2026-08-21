@@ -22,6 +22,7 @@ from . import (
     inspect_changes,
     inspect_preview,
     inspect_images,
+    inspect_package,
     install_dependencies,
     list_files,
     materialize_artifact,
@@ -34,6 +35,7 @@ from . import (
     read_process_output,
     run_bash,
     run_command,
+    run_tests,
     start_process,
     stop_preview,
     stop_process,
@@ -76,6 +78,7 @@ TOOL_SPECS = (
     _spec(grep, "low", "read", paths=("path",)),
     _spec(find_definition, "low", "read", paths=("path",)),
     _spec(inspect_changes, "low", "read", paths=("path",)),
+    _spec(inspect_package, "high", "read"),
     _spec(inspect_images, "low", "read", capability="vision"),
     _spec(browser_open, "high", "preview", paths=("path",), lifecycle="managed", capability="browser"),
     _spec(browser_inspect, "low", "preview", lifecycle="managed", capability="browser"),
@@ -89,6 +92,7 @@ TOOL_SPECS = (
     _spec(materialize_artifact, "high", "write", mutates=True, paths=("path",)),
     _spec(run_bash, "critical", "command", mutates=True),
     _spec(run_command, "critical", "command", mutates=True, paths=("cwd",)),
+    _spec(run_tests, "critical", "command", mutates=True),
     _spec(install_dependencies, "critical", "install", mutates=True, paths=("directory",)),
     _spec(start_process, "critical", "process", mutates=True, paths=("cwd",), lifecycle="managed"),
     _spec(poll_process, "low", "process"),
@@ -102,10 +106,10 @@ TOOL_SPECS = (
 
 # Backward-compatible module list plus a central metadata registry.
 TOOLS = [
-    read_file, list_files, grep, find_definition, inspect_changes, inspect_images,
+    read_file, list_files, grep, find_definition, inspect_changes, inspect_package, inspect_images,
     browser_open, browser_inspect, browser_act, browser_screenshot, browser_close,
     publish_output, write_file, edit_file, apply_patch,
-    materialize_artifact, run_bash, run_command, install_dependencies,
+    materialize_artifact, run_bash, run_command, run_tests, install_dependencies,
     start_process, poll_process, read_process_output, stop_process, open_path,
     preview_html, inspect_preview, stop_preview,
 ]
@@ -237,6 +241,10 @@ def register_change_inspection_source(workspace: str | Path, source: Any) -> Non
     inspect_changes.register_source(workspace, source)
 
 
+def register_test_output_recorder(workspace: str | Path, recorder: Any) -> None:
+    run_tests.register_raw_output_recorder(workspace, recorder)
+
+
 def shutdown_workspace_resources(workspace: str | Path) -> None:
     process_manager.shutdown_workspace(workspace)
     browser_session.shutdown_workspace(workspace)
@@ -246,6 +254,8 @@ def shutdown_workspace_resources(workspace: str | Path) -> None:
     publish_output.unregister_provider(workspace)
     find_definition.unregister_index(workspace)
     inspect_changes.unregister_source(workspace)
+    inspect_package.unregister_workspace(workspace)
+    run_tests.unregister_raw_output_recorder(workspace)
 
 
 def requires_approval(name: str, args: dict | None = None) -> bool:
@@ -349,6 +359,11 @@ def run_tool_detailed(name: str, args: dict) -> ToolExecutionResult:
                     changed_paths=exec_result.changed_paths,
                     error_code=exec_result.error_code,
                 )
+        if exec_result.ok and name == "install_dependencies":
+            try:
+                inspect_package.invalidate_cache(get_workspace())
+            except Exception:
+                pass
         return exec_result
     except ToolArgumentError as e:
         return ToolExecutionResult(False, f"Error: invalid arguments: {e}", error_code="invalid_arguments")
@@ -367,4 +382,5 @@ __all__ = [
     "risk_map", "run_tool", "run_tool_detailed", "shutdown_workspace_resources",
     "workspace_context", "register_artifact_provider", "register_vision_evaluator",
     "register_output_publisher", "register_repository_index",
+    "register_test_output_recorder",
 ]

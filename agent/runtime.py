@@ -684,6 +684,10 @@ class AgentRuntime:
             self.workspace,
             ChangeInspectionService(self.store, self.workspace),
         )
+        tools.register_test_output_recorder(
+            self.workspace,
+            self._record_test_run_output,
+        )
         tools.configure_workspace(self.workspace)
         self._model_lifecycle_unsubscribe = self.events.subscribe(
             self._on_model_lifecycle_event
@@ -913,6 +917,57 @@ class AgentRuntime:
                         "revision for fresh review."
                     ),
                 )
+
+    def _record_test_run_output(
+        self,
+        receipt: Mapping[str, Any],
+        raw_output: str,
+    ) -> str:
+        """Persist redacted pytest output and bind its receipt to active changes."""
+
+        tool_context = tools.get_tool_context()
+        goal_id = tool_context.goal_id
+        safe_raw = redact_text(raw_output, 2_000_000)
+        event = self.store.append_event(
+            "test_run.completed",
+            goal_id=goal_id,
+            entity_type="task",
+            entity_id=tool_context.task_id,
+            payload={
+                "receipt": dict(receipt),
+                "raw_output": safe_raw,
+                "raw_output_bytes": len(safe_raw.encode("utf-8")),
+            },
+        )
+        bound_receipt = {**dict(receipt), "raw_output_reference": f"event:{event.id}"}
+        try:
+            ultra_change = self.store.latest_change_set_for_goal(goal_id)
+        except (NotFoundError, StateStoreError):
+            ultra_change = None
+        if ultra_change is not None:
+            prior = list(ultra_change.metadata.get("test_run_receipts", ()))
+            prior.append(bound_receipt)
+            self.store.save_change_set(replace(
+                ultra_change,
+                metadata={**dict(ultra_change.metadata), "test_run_receipts": prior[-50:]},
+            ))
+        else:
+            try:
+                goal = self.store.get_goal(goal_id)
+            except (NotFoundError, StateStoreError):
+                goal = None
+            if goal is not None:
+                changes = [dict(item) for item in goal.metadata.get("goal_change_sets", ())]
+                if changes:
+                    receipts = list(changes[-1].get("test_run_receipts", ()))
+                    receipts.append(bound_receipt)
+                    changes[-1]["test_run_receipts"] = receipts[-50:]
+                    self.store.update_goal_metadata(goal_id, goal_change_sets=changes)
+                else:
+                    receipts = list(goal.metadata.get("test_run_receipts", ()))
+                    receipts.append(bound_receipt)
+                    self.store.update_goal_metadata(goal_id, test_run_receipts=receipts[-50:])
+        return f"event:{event.id}"
 
     @property
     def provider_name(self) -> str:
@@ -16952,6 +17007,17 @@ class AgentRuntime:
             return f"quality target is {quality_state}; concrete refinement and fresh verification are required"
         if goal.metadata.get("latest_evaluation_stale") and quality_state == "converged":
             return "the claimed converged evaluation predates the latest mutation"
+        from .test_runs import completion_blockers_for_test_runs
+        test_receipts = list(goal.metadata.get("test_run_receipts", ()))
+        test_receipts.extend(
+            receipt
+            for change_set in goal.metadata.get("goal_change_sets", ())
+            if isinstance(change_set, Mapping)
+            for receipt in change_set.get("test_run_receipts", ())
+        )
+        test_blockers = completion_blockers_for_test_runs(test_receipts)
+        if test_blockers:
+            return test_blockers[0]
         if plan.status != PlanStatus.ACCEPTED or goal.active_plan_revision != plan.revision:
             return "the latest plan revision is not accepted"
         incomplete = [
@@ -19520,6 +19586,7 @@ class AgentRuntime:
             "grep": f"Searching project text for {target}",
             "run_command": f"Running the project command · {target}",
             "run_bash": f"Running the project command · {target}",
+            "run_tests": f"Running structured project tests · {target}",
             "install_dependencies": "Checking and installing declared dependencies",
             "start_process": "Starting the project and waiting for readiness",
             "poll_process": "Checking the running project",
@@ -19584,7 +19651,7 @@ class AgentRuntime:
         before = {path: self._chat_path_hash(self.workspace, path) for path in candidate_paths}
         workspace_before = (
             self._chat_workspace_hashes(self.workspace)
-            if call.name in {"run_bash", "run_command", "install_dependencies"}
+            if call.name in {"run_bash", "run_command", "run_tests", "install_dependencies"}
             else {}
         )
         try:
@@ -19870,7 +19937,21 @@ class AgentRuntime:
 
         known_artifacts = self.store.list_chat_artifacts(self.session_id)
 
+        project_profile = self.refresh_project_profile_if_stale()
+        python_dependencies_detected = bool(
+            "python" in {item.casefold() for item in project_profile.languages}
+            and (
+                project_profile.package_managers
+                or any(
+                    Path(item).name.casefold()
+                    in {"pyproject.toml", "requirements.txt", "setup.py", "pipfile"}
+                    for item in project_profile.manifests
+                )
+            )
+        )
         base_allowed_names = tools.names(categories=semantic_decision.allowed_categories)
+        if not python_dependencies_detected:
+            base_allowed_names = frozenset(set(base_allowed_names) - {"inspect_package"})
         capability_rows = tuple(
             row for row in tools.capability_report()
             if str(row.get("name") or "") in base_allowed_names
@@ -19905,6 +19986,7 @@ class AgentRuntime:
             require_browser=outcome_contract.require_browser_open,
             require_visual_review=outcome_contract.require_visual_inspection,
             require_output=outcome_contract.require_output,
+            python_dependencies_detected=python_dependencies_detected,
         )
         if semantic_decision.route is RouteKind.ACTION and outcome_contract.active:
             system += (

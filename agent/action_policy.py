@@ -63,6 +63,12 @@ def classify_action(
     """Return the smallest user-attention boundary that safely fits an action."""
 
     tool = str(name)
+    if tool == "inspect_package":
+        return ActionPolicyDecision(
+            ApprovalRequirement.SESSION,
+            "package_inspection",
+            "Allow bounded package API inspection in the project environment",
+        )
     if tool in _READ_TOOLS:
         return ActionPolicyDecision(ApprovalRequirement.AUTO, "read", "Read-only project inspection")
     if tool in _WRITE_TOOLS:
@@ -70,6 +76,12 @@ def classify_action(
             ApprovalRequirement.AUTO,
             "workspace_write",
             "Edits stay inside the selected project and remain reviewable",
+        )
+    if tool == "run_tests":
+        return ActionPolicyDecision(
+            ApprovalRequirement.AUTO if sandboxed else ApprovalRequirement.SESSION,
+            "project_checks",
+            "Pytest is isolated" if sandboxed else "Allow project tests on this computer for this session",
         )
     if tool in {"run_bash", "run_command"}:
         command = str(args.get("command") or "")

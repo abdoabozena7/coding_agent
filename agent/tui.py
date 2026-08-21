@@ -2678,7 +2678,7 @@ class PersistentWorkspaceApp:
             else "class:workspace.actor.tool"
         )
         tool = str(entry.tool or entry.message or "operation")
-        is_command = tool in {"run_bash", "run_command", "shell_command", "start_process"}
+        is_command = tool in {"run_bash", "run_command", "run_tests", "shell_command", "start_process"}
         verb = (
             "Running" if state == "active" and is_command
             else "Using" if state == "active"

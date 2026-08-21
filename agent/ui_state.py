@@ -1302,7 +1302,7 @@ class WorkspaceUIStore:
     def _tool_activity_detail(data: Mapping[str, Any], tool: str) -> str:
         args = data.get("args")
         values = args if isinstance(args, Mapping) else {}
-        if tool in {"run_bash", "run_command", "shell_command", "start_process"}:
+        if tool in {"run_bash", "run_command", "run_tests", "shell_command", "start_process"}:
             command = values.get("command") or values.get("cmd")
             if command:
                 return redact_text(" ".join(str(command).split()), 1_200)
@@ -2225,7 +2225,7 @@ class WorkspaceUIStore:
                     self.append_transcript(
                         "assistant", f"File change recorded: {one_line[:800] or tool.replace('_', ' ')}"
                     )
-                elif tool in {"run_bash", "run_command"} and any(
+                elif tool in {"run_bash", "run_command", "run_tests"} and any(
                     token in one_line.casefold() for token in ("passed", "failed", "test", "pytest")
                 ):
                     self.append_transcript("assistant", f"Test result: {one_line[:1000]}")

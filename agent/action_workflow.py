@@ -93,6 +93,7 @@ class ActionExecutionCoordinatorV1:
     companion_start_failure: str = ""
     degraded_runtime_warnings: tuple[str, ...] = ()
     workspace_mutated: bool = False
+    python_dependencies_detected: bool = False
 
     @classmethod
     def build(
@@ -103,6 +104,7 @@ class ActionExecutionCoordinatorV1:
         require_browser: bool = False,
         require_visual_review: bool = False,
         require_output: bool = False,
+        python_dependencies_detected: bool = False,
     ) -> "ActionExecutionCoordinatorV1":
         return cls(
             requested_effects=_effect_names(requested_effects),
@@ -110,6 +112,7 @@ class ActionExecutionCoordinatorV1:
             require_browser=bool(require_browser),
             require_visual_review=bool(require_visual_review),
             require_output=bool(require_output),
+            python_dependencies_detected=bool(python_dependencies_detected),
         )
 
     @property
@@ -385,6 +388,8 @@ class ActionExecutionCoordinatorV1:
                 self.browser_inspected = False
         elif name in {"run_command", "run_bash"} and not self.require_browser:
             self.runtime_ready = True
+        elif name == "run_tests" and payload.get("passed") is True and not self.require_browser:
+            self.runtime_ready = True
         elif name == "preview_html":
             self.runtime_ready = True
             self.browser_opened = bool(payload.get("browser_opened"))
@@ -577,7 +582,10 @@ class ActionExecutionCoordinatorV1:
             return frozenset(base)
         phase = self.phase
         read_tools = {"list_files", "read_file", "grep", "find_definition"}
+        if self.python_dependencies_detected:
+            read_tools.add("inspect_package")
         change_tools = {"inspect_changes"}
+        verification_tools = {"run_tests"}
         lifecycle = {"poll_process", "read_process_output", "stop_process"}
         mutation_tools: set[str] = set()
         if "write" in self.requested_effects:
@@ -598,7 +606,9 @@ class ActionExecutionCoordinatorV1:
             if not (self.require_browser and self.browser_start_spec()):
                 wanted |= {"run_command", "run_bash"}
             if self.workspace_mutated:
-                wanted |= change_tools
+                wanted |= change_tools | verification_tools
+            if self.last_failure_tool in {"run_command", "run_bash", "run_tests"}:
+                wanted |= verification_tools | read_tools
             # A concrete startup failure may require source/config diagnosis.
             # Before that, or when browser evidence already proves the exact
             # missing companion origin, extra repository reads are no-progress.
@@ -641,7 +651,7 @@ class ActionExecutionCoordinatorV1:
         elif phase is ActionWorkflowPhase.VISUAL_REVIEW:
             wanted = lifecycle | {"inspect_images"}
             if self.workspace_mutated:
-                wanted |= change_tools
+                wanted |= change_tools | verification_tools
         elif phase is ActionWorkflowPhase.PUBLISH_OUTPUT:
             wanted = lifecycle | {"publish_output"}
             if self.workspace_mutated:
