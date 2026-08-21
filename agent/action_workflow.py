@@ -92,6 +92,7 @@ class ActionExecutionCoordinatorV1:
     companion_start_attempted: bool = False
     companion_start_failure: str = ""
     degraded_runtime_warnings: tuple[str, ...] = ()
+    workspace_mutated: bool = False
 
     @classmethod
     def build(
@@ -328,6 +329,16 @@ class ActionExecutionCoordinatorV1:
             return
         self.last_failure = ""
         self.last_failure_tool = ""
+        if name in {
+            "write_file",
+            "edit_file",
+            "apply_patch",
+            "materialize_artifact",
+            "run_bash",
+            "run_command",
+            "install_dependencies",
+        }:
+            self.workspace_mutated = True
         payload = _payload(output)
         if name == "list_files":
             files = []
@@ -566,6 +577,7 @@ class ActionExecutionCoordinatorV1:
             return frozenset(base)
         phase = self.phase
         read_tools = {"list_files", "read_file", "grep", "find_definition"}
+        change_tools = {"inspect_changes"}
         lifecycle = {"poll_process", "read_process_output", "stop_process"}
         mutation_tools: set[str] = set()
         if "write" in self.requested_effects:
@@ -585,6 +597,8 @@ class ActionExecutionCoordinatorV1:
             }
             if not (self.require_browser and self.browser_start_spec()):
                 wanted |= {"run_command", "run_bash"}
+            if self.workspace_mutated:
+                wanted |= change_tools
             # A concrete startup failure may require source/config diagnosis.
             # Before that, or when browser evidence already proves the exact
             # missing companion origin, extra repository reads are no-progress.
@@ -626,8 +640,12 @@ class ActionExecutionCoordinatorV1:
             wanted = lifecycle | {"browser_inspect", "browser_act", "browser_screenshot", "browser_close"}
         elif phase is ActionWorkflowPhase.VISUAL_REVIEW:
             wanted = lifecycle | {"inspect_images"}
+            if self.workspace_mutated:
+                wanted |= change_tools
         elif phase is ActionWorkflowPhase.PUBLISH_OUTPUT:
             wanted = lifecycle | {"publish_output"}
+            if self.workspace_mutated:
+                wanted |= change_tools
         else:
             wanted = base
         return frozenset(base.intersection(wanted))

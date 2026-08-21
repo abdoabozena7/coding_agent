@@ -167,6 +167,16 @@ class _MutationTransportExhausted(AgentProtocolError):
 
 _READ_TOOLS = tools.names(categories={"read"})
 _WRITE_TOOLS = tools.names(categories={"write", "command", "install"})
+_INSPECT_CHANGES_PHASES = frozenset({
+    InnerPhase.IMPLEMENT.value,
+    InnerPhase.REVIEW.value,
+    InnerPhase.TEST.value,
+    InnerPhase.FIX.value,
+    InnerPhase.INTEGRATE.value,
+    InnerPhase.GLOBAL_INTEGRATION.value,
+    InnerPhase.GLOBAL_REVIEW.value,
+    InnerPhase.FINAL_EVIDENCE.value,
+})
 _FILE_WRITE_TOOLS = tools.names(categories={"write"})
 _TOOL_RISK = tools.risk_map()
 _TESTER_VERIFICATION_COMMAND_RE = re.compile(
@@ -3083,6 +3093,8 @@ class WorkspaceUltraAgent:
             and not request.task.get("component_assembler")
         )
         allowed_tools = self._allowed_tools()
+        if request.phase not in _INSPECT_CHANGES_PHASES:
+            allowed_tools = allowed_tools - {"inspect_changes"}
         if local_governed_mutation_phase and request.phase == InnerPhase.FIX.value:
             contract_metadata = (
                 dict(request_contract.get("metadata", {}))
@@ -10573,6 +10585,8 @@ class UltraSession:
         )._allowed_tools()
         if call.name not in allowed:
             return f"Error: role {request.role.value} cannot use {call.name}"
+        if call.name == "inspect_changes" and request.phase not in _INSPECT_CHANGES_PHASES:
+            return f"Error: inspect_changes is not available during phase {request.phase}"
         args = dict(call.args) if isinstance(call.args, dict) else {}
         tool_val_receipts: list[dict[str, Any]] = []
         # ``.`` is a valid directory scope in a task contract, but not a
@@ -10941,7 +10955,11 @@ class UltraSession:
                 pre_text = ""
         before_workspace = self._workspace_hashes() if call.name in _WRITE_TOOLS and not path else {}
         try:
-            with tools.workspace_context(self.workspace):
+            with tools.workspace_context(
+                self.workspace,
+                goal_id=self.goal_id or "goal",
+                task_id=task_id or request.node_id or request.phase,
+            ):
                 if call.name in {"run_bash", "run_command"}:
                     assert self.orchestrator
                     with self.orchestrator.scheduler.leases.mutating_shell(request.node_id or request.role.value):

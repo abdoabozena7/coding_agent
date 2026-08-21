@@ -19,6 +19,7 @@ from . import (
     edit_file,
     find_definition,
     grep,
+    inspect_changes,
     inspect_preview,
     inspect_images,
     install_dependencies,
@@ -74,6 +75,7 @@ TOOL_SPECS = (
     _spec(list_files, "low", "read", paths=("path",)),
     _spec(grep, "low", "read", paths=("path",)),
     _spec(find_definition, "low", "read", paths=("path",)),
+    _spec(inspect_changes, "low", "read", paths=("path",)),
     _spec(inspect_images, "low", "read", capability="vision"),
     _spec(browser_open, "high", "preview", paths=("path",), lifecycle="managed", capability="browser"),
     _spec(browser_inspect, "low", "preview", lifecycle="managed", capability="browser"),
@@ -100,7 +102,7 @@ TOOL_SPECS = (
 
 # Backward-compatible module list plus a central metadata registry.
 TOOLS = [
-    read_file, list_files, grep, find_definition, inspect_images,
+    read_file, list_files, grep, find_definition, inspect_changes, inspect_images,
     browser_open, browser_inspect, browser_act, browser_screenshot, browser_close,
     publish_output, write_file, edit_file, apply_patch,
     materialize_artifact, run_bash, run_command, install_dependencies,
@@ -231,6 +233,10 @@ def register_repository_index(workspace: str | Path, index: Any) -> None:
     find_definition.register_index(workspace, index)
 
 
+def register_change_inspection_source(workspace: str | Path, source: Any) -> None:
+    inspect_changes.register_source(workspace, source)
+
+
 def shutdown_workspace_resources(workspace: str | Path) -> None:
     process_manager.shutdown_workspace(workspace)
     browser_session.shutdown_workspace(workspace)
@@ -239,6 +245,7 @@ def shutdown_workspace_resources(workspace: str | Path) -> None:
     inspect_images.unregister_evaluator(workspace)
     publish_output.unregister_provider(workspace)
     find_definition.unregister_index(workspace)
+    inspect_changes.unregister_source(workspace)
 
 
 def requires_approval(name: str, args: dict | None = None) -> bool:

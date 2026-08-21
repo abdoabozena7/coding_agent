@@ -67,6 +67,7 @@ from .control import (
     ControlValidationError,
     validate_control_call,
 )
+from .change_inspection import ChangeInspectionService
 from .events import EventBus
 from .hardware import probe_local_gpu
 from .intake import (
@@ -679,6 +680,10 @@ class AgentRuntime:
         tools.register_vision_evaluator(self.workspace, self._evaluate_images_with_provider)
         tools.register_output_publisher(self.workspace, self._publish_output_tool)
         tools.register_repository_index(self.workspace, self.repository_index)
+        tools.register_change_inspection_source(
+            self.workspace,
+            ChangeInspectionService(self.store, self.workspace),
+        )
         tools.configure_workspace(self.workspace)
         self._model_lifecycle_unsubscribe = self.events.subscribe(
             self._on_model_lifecycle_event

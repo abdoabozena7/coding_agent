@@ -5830,6 +5830,26 @@ class StateStore:
         ).fetchall()
         return tuple(self._change_set_from_row(row) for row in rows)
 
+    def get_change_set(self, change_set_id: str) -> ChangeSetV1:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM change_sets WHERE id=?", (change_set_id,)
+            ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Change Set not found: {change_set_id}")
+        return self._change_set_from_row(row)
+
+    def latest_change_set_for_goal(self, goal_id: str) -> ChangeSetV1 | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT change_sets.* FROM change_sets "
+                "JOIN ultra_runs ON ultra_runs.id=change_sets.ultra_run_id "
+                "WHERE ultra_runs.goal_id=? "
+                "ORDER BY change_sets.updated_at DESC,change_sets.id DESC LIMIT 1",
+                (goal_id,),
+            ).fetchone()
+        return self._change_set_from_row(row) if row is not None else None
+
     def record_mutation(
         self,
         change_set_id: str,
@@ -5858,6 +5878,21 @@ class StateStore:
             "SELECT * FROM mutation_ledger WHERE change_set_id=? ORDER BY created_at,id", (change_set_id,)
         ).fetchall()
         return tuple({**dict(row), "metadata": _loads(row["metadata_json"], {})} for row in rows)
+
+    def list_recent_mutations(
+        self, change_set_id: str, *, limit: int = 1000
+    ) -> tuple[dict[str, Any], ...]:
+        bounded_limit = max(1, min(int(limit), 10_000))
+        rows = self._connection.execute(
+            "SELECT * FROM mutation_ledger WHERE change_set_id=? "
+            "ORDER BY created_at DESC,id DESC LIMIT ?",
+            (change_set_id, bounded_limit),
+        ).fetchall()
+        rows = tuple(reversed(rows))
+        return tuple(
+            {**dict(row), "metadata": _loads(row["metadata_json"], {})}
+            for row in rows
+        )
 
     def put_quality_finding(self, item: QualityFindingV1) -> QualityFindingV1:
         """Insert or return the existing fingerprint-equivalent finding."""
