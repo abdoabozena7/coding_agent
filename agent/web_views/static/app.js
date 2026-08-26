@@ -8,11 +8,20 @@ const escapeHtml = (value) => String(value ?? "")
 const pathParts = location.pathname.split("/").filter(Boolean);
 const sessionId = pathParts[1] || "";
 const requestedShell = pathParts[2] || "plan";
+const embeddedWorkspace = new URLSearchParams(location.search).get("embedded") === "1";
+const embeddedTheme = new URLSearchParams(location.search).get("theme");
+document.documentElement.dataset.embedded = String(embeddedWorkspace);
+document.documentElement.dataset.theme = embeddedTheme === "light" ? "light" : "dark";
+document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.data?.type !== "ga3bad-theme") return;
+  document.documentElement.dataset.theme = event.data.theme === "light" ? "light" : "dark";
+  document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
+});
 const legacyTab = ["agents", "tree", "execution"].includes(requestedShell)
   ? "agents" : ["history"].includes(requestedShell) ? "timeline" : "overview";
 const initialPage = requestedShell === "plan" ? "plan" : "live";
 const csrf = decodeURIComponent((document.cookie.match(/(?:^|; )ga3bad_csrf=([^;]*)/) || [])[1] || "");
-$("#outputNav").href = `/sessions/${encodeURIComponent(sessionId)}/output`;
 
 function draftStorageKey(kind, suffix = "") {
   return `ga3bad:${sessionId}:${kind}${suffix ? `:${suffix}` : ""}`;
@@ -53,6 +62,7 @@ const state = {
   eventSource: null,
   pollTimer: null,
   toastTimer: null,
+  workspaceActive: true,
 };
 
 function statusLabel(value) {
@@ -192,6 +202,10 @@ function navigate(page, tab = null, { replace = false } = {}) {
   state.page = page === "plan" ? "plan" : "live";
   if (tab) state.liveTab = tab;
   const suffix = state.page === "plan" ? "plan" : "live";
+  if (embeddedWorkspace && window.parent !== window) {
+    window.parent.postMessage({ type: "ga3bad-workspace-navigate", view: suffix }, location.origin);
+    return;
+  }
   const url = `/sessions/${encodeURIComponent(sessionId)}/${suffix}`;
   history[replace ? "replaceState" : "pushState"]({ page: state.page, tab: state.liveTab }, "", url);
   updateChrome();
@@ -545,6 +559,7 @@ async function refresh({ force = false } = {}) {
 }
 
 function startEvents() {
+  if (!state.workspaceActive) return;
   state.eventSource?.close();
   const source = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events`);
   state.eventSource = source;
@@ -557,8 +572,30 @@ function startEvents() {
   source.addEventListener("activity", schedule);
   source.onerror = () => setConnection("offline", "Polling");
   clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(() => refresh(), 5000);
+  state.pollTimer = setInterval(() => {
+    if (state.workspaceActive) refresh();
+  }, 5000);
 }
+
+function setWorkspaceActive(active) {
+  const next = Boolean(active);
+  if (state.workspaceActive === next) return;
+  state.workspaceActive = next;
+  if (!next) {
+    state.eventSource?.close();
+    state.eventSource = null;
+    clearTimeout(state.sseTimer);
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+    return;
+  }
+  refresh().then(startEvents);
+}
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.data?.type !== "ga3bad-workspace-visibility") return;
+  setWorkspaceActive(event.data.active);
+});
 
 function bindShell() {
   $$("[data-page]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.page)));
@@ -580,7 +617,7 @@ function bindShell() {
 
 async function init() {
   bindShell();
-  history.replaceState({ page: state.page, tab: state.liveTab }, "", location.pathname);
+  history.replaceState({ page: state.page, tab: state.liveTab }, "", `${location.pathname}${location.search}`);
   updateChrome();
   await refresh({ force: true });
   startEvents();

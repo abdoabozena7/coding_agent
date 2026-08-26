@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import json
+import os
 import re
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock, Thread
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlsplit
 
 from ..models import (
+    DelegationStatus,
     GoalStatus,
     Plan,
     PlanStatus,
@@ -22,10 +32,13 @@ from ..models import (
 )
 from ..model_catalog import ExecutionClass, ModelCatalog
 from ..quality import ChangeSetStatus
+from ..sandbox import AccessLevel, DockerSandbox, PermissionAdapter
 from ..store import NotFoundError, StalePlanError
 from ..ultra_models import AgentRunStatus, WorkNodeStatus
 from ..version_control import GitProtectionManager, VersionControlError
+from ..workflow import is_unambiguous_plan_approval
 from ..advanced_tracing import AdvancedTraceProjection
+from ..workspace_registry import list_recent_workspaces, record_workspace
 from .schemas import (
     PlanDocumentPayload,
     PlanPayload,
@@ -33,6 +46,7 @@ from .schemas import (
     WorkspaceActionRequest,
     WorkspaceActionReceipt,
     WorkspaceContextPayload,
+    ProjectSelectionRequest,
     HistorySnapshotPayload,
     ThreadSnapshotPayload,
 )
@@ -64,6 +78,99 @@ _INTERNAL_REPAIR_SUFFIX = re.compile(
     r"ULTRA foundation/phase\s+.+?failed after three targeted typed-return repairs:.*$",
     re.IGNORECASE | re.DOTALL,
 )
+
+
+_APP_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _projects_root() -> Path:
+    configured = str(os.getenv("AGENT_PROJECTS_DIR") or "").strip()
+    return Path(configured).expanduser() if configured else _APP_ROOT / "projects"
+
+
+def _resolve_project(path: str | os.PathLike[str], *, create: bool = False) -> Path:
+    candidate = Path(path).expanduser()
+    if create:
+        candidate.mkdir(parents=True, exist_ok=True)
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError("selected project is not a directory")
+    return resolved
+
+
+def _next_project_name(root: Path) -> str:
+    used: set[int] = set()
+    for item in root.iterdir() if root.is_dir() else ():
+        match = re.fullmatch(r"project-(\d+)", item.name, flags=re.IGNORECASE)
+        if match and item.is_dir():
+            used.add(int(match.group(1)))
+    index = 1
+    while index in used:
+        index += 1
+    return f"project-{index:03d}"
+
+
+def _choose_existing_folder(initial: Path) -> Path | None:
+    """Use the native local folder picker when the Web view is running on Windows."""
+
+    dialog_root = None
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        dialog_root = tk.Tk()
+        dialog_root.withdraw()
+        try:
+            dialog_root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        dialog_root.update_idletasks()
+        selected = filedialog.askdirectory(
+            parent=dialog_root,
+            title="Choose an existing project folder",
+            initialdir=str(initial),
+            mustexist=True,
+        )
+        return Path(selected) if selected else None
+    except Exception:
+        return None
+    finally:
+        if dialog_root is not None:
+            try:
+                dialog_root.destroy()
+            except Exception:
+                pass
+
+
+def _owner_url(workspace: Path) -> str | None:
+    """Return an existing local Web URL for a project, if one is alive."""
+
+    owners = workspace / ".coding-agent"
+    if not owners.is_dir():
+        return None
+    for path in owners.glob("*.owner.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            port = int(payload.get("web_port") or 0)
+            token = str(payload.get("web_token") or "").strip()
+            session_id = str(payload.get("session_id") or "").strip()
+            pid = int(payload.get("pid") or 0)
+            if not (1 <= port <= 65535 and token and session_id):
+                continue
+            if pid:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    continue
+            from urllib.parse import quote
+
+            return (
+                f"http://127.0.0.1:{port}/sessions/{quote(session_id, safe='')}"
+                f"/chat?token={quote(token, safe='')}"
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            continue
+    return None
 
 
 def _public_task_description(value: Any) -> str:
@@ -104,6 +211,22 @@ def _public_workflow_reason(
         return (
             "The model response needs a small repair before the workflow can continue. "
             "The saved request is ready for a targeted retry."
+        )
+    if any(
+        marker in lower
+        for marker in (
+            "http 429",
+            "usage limit",
+            "session limit",
+            "quota exhausted",
+            "quota exceeded",
+            "rate limit",
+            "too many requests",
+        )
+    ):
+        return (
+            "The provider limit was reached. The exact checkpoint is saved and "
+            "will retry automatically after backoff."
         )
     if not text:
         if kind == "quota":
@@ -174,6 +297,13 @@ def _public_provider_recovery(
     if not isinstance(value, Mapping):
         return {}
     result = dict(value)
+    if result.get("last_error") and not result.get("error"):
+        result["error"] = _public_workflow_reason(
+            result.get("last_error"),
+            failure_kind=str(result.get("failure_kind") or failure_kind),
+            local=local,
+        )
+    result.pop("last_error", None)
     if result.get("error"):
         result["error"] = _public_workflow_reason(
             result.get("error"),
@@ -320,8 +450,179 @@ class CoreWebAdapter:
         self.events = runtime.events
         self.session_id = runtime.session_id
         self._lock = RLock()
+        self._chat_turn_lock = Lock()
         self._requested_view = "plan"
         self._on_execution_requested = on_execution_requested
+        self._project_launches: dict[str, dict[str, Any]] = {}
+        self._project_chat_cache: dict[
+            str,
+            tuple[tuple[int, int, int, int], float, tuple[dict[str, Any], ...]],
+        ] = {}
+
+    def project_options_snapshot(self) -> dict[str, Any]:
+        """Return real project choices for the first deterministic setup step."""
+
+        current = _resolve_project(self.runtime.workspace)
+        entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in list_recent_workspaces(limit=None):
+            if not item.get("available"):
+                continue
+            try:
+                path = _resolve_project(str(item.get("path") or ""))
+            except (OSError, RuntimeError, ValueError):
+                continue
+            key = os.path.normcase(str(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append({
+                "id": str(path),
+                "name": str(item.get("name") or path.name),
+                "path": str(path),
+                "current": path == current,
+                "last_opened": float(item.get("last_opened") or 0),
+            })
+        if os.path.normcase(str(current)) not in seen:
+            entries.insert(0, {
+                "id": str(current),
+                "name": current.name,
+                "path": str(current),
+                "current": True,
+                "last_opened": 0,
+            })
+        return {
+            "current": {
+                "id": str(current),
+                "name": current.name,
+                "path": str(current),
+            },
+            "projects_root": str(_projects_root()),
+            "recent": entries,
+        }
+
+    def _set_project_launch(self, launch_id: str, **values: Any) -> dict[str, Any]:
+        with self._lock:
+            launch = self._project_launches.setdefault(launch_id, {})
+            launch.update(values)
+            return dict(launch)
+
+    def project_launch_snapshot(self, launch_id: str) -> dict[str, Any]:
+        with self._lock:
+            launch = dict(self._project_launches.get(str(launch_id)) or {})
+        if not launch:
+            raise NotFoundError("project launch was not found")
+        return launch
+
+    def _watch_project_launch(self, launch_id: str, workspace: Path, started_at: float) -> None:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            url = _owner_url(workspace)
+            if url:
+                self._set_project_launch(
+                    launch_id,
+                    status="ready",
+                    url=url,
+                    project={"id": str(workspace), "name": workspace.name, "path": str(workspace)},
+                )
+                return
+            time.sleep(0.25)
+        self._set_project_launch(
+            launch_id,
+            status="error",
+            error="The project runtime did not become ready. Try opening it again.",
+        )
+
+    def _open_project_runtime(self, workspace: Path) -> dict[str, Any]:
+        current = _resolve_project(self.runtime.workspace)
+        if workspace == current:
+            return {
+                "status": "selected",
+                "current": True,
+                "project": {"id": str(workspace), "name": workspace.name, "path": str(workspace)},
+            }
+        existing = _owner_url(workspace)
+        if existing:
+            return {
+                "status": "ready",
+                "url": existing,
+                "project": {"id": str(workspace), "name": workspace.name, "path": str(workspace)},
+            }
+        provider = str(getattr(self.runtime, "provider_name", "") or "").strip().casefold()
+        model = str(getattr(self.runtime, "model_name", "") or "").strip()
+        command = [
+            sys.executable,
+            "-m",
+            "agent",
+            "--workspace",
+            str(workspace),
+            "--new-session",
+            "--model",
+            model,
+            "--permissions",
+            AccessLevel.NORMAL.value,
+            "--mode",
+            "execution",
+            "--web-only",
+            "--command",
+            "/chat",
+        ]
+        if provider in {"openai", "gemini", "ollama"}:
+            command[command.index("--model"):command.index("--model")] = ["--provider", provider]
+        env = os.environ.copy()
+        env["GA3BAD_PLAIN_UI"] = "1"
+        env["GA3BAD_TERMINAL_ONLY"] = "0"
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        try:
+            subprocess.Popen(
+                command,
+                cwd=str(_APP_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=os.name != "nt",
+            )
+        except OSError as exc:
+            raise ValueError(f"could not open the selected project: {exc}") from exc
+        launch_id = uuid.uuid4().hex
+        self._set_project_launch(
+            launch_id,
+            status="opening",
+            project={"id": str(workspace), "name": workspace.name, "path": str(workspace)},
+        )
+        Thread(
+            target=self._watch_project_launch,
+            args=(launch_id, workspace, time.monotonic()),
+            name=f"project-launch-{launch_id[:8]}",
+            daemon=True,
+        ).start()
+        return {"status": "opening", "launch_id": launch_id, "project": {"id": str(workspace), "name": workspace.name, "path": str(workspace)}}
+
+    def select_project(self, request: ProjectSelectionRequest) -> dict[str, Any]:
+        """Resolve Recent/New/Picker into an actual project runtime."""
+
+        if request.source == "recent":
+            if not request.path:
+                raise ValueError("choose a recent project")
+            workspace = _resolve_project(request.path)
+        elif request.source == "new":
+            root = _resolve_project(_projects_root(), create=True)
+            workspace = _resolve_project(root / _next_project_name(root), create=True)
+        else:
+            root = _resolve_project(_projects_root(), create=True)
+            selected = _choose_existing_folder(root)
+            if selected is None:
+                return {"status": "cancelled"}
+            workspace = _resolve_project(selected)
+        try:
+            record_workspace(workspace)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return self._open_project_runtime(workspace)
 
     def _goal(self) -> Any:
         goal = self.runtime.active_goal() or self.store.get_latest_goal(self.session_id)
@@ -343,6 +644,16 @@ class CoreWebAdapter:
         active = self.runtime.active_goal()
         if active is not None:
             return active
+        # A route-neutral request is durable before its Goal row exists.  Do
+        # not let the preceding terminal Goal leak its plan, workers, controls,
+        # or status into that new request's preparation window.
+        try:
+            session = self.store.get_workflow_session(self.session_id)
+            pending = dict((session.get("state") or {}).get("pending_semantic_turn") or {})
+        except Exception:
+            pending = {}
+        if pending and str(pending.get("status") or "").casefold() != "completed":
+            return None
         latest = self.store.get_latest_goal(self.session_id)
         if (
             latest is not None
@@ -414,6 +725,8 @@ class CoreWebAdapter:
         return None
 
     def request_view(self, view_name: str) -> None:
+        if view_name == "chat":
+            view_name = "thread"
         if view_name == "live":
             view_name = "agents"
         if view_name in {"execution", "tree"}:
@@ -424,6 +737,228 @@ class CoreWebAdapter:
             raise ValueError(f"unknown workspace view: {view_name}")
         with self._lock:
             self._requested_view = view_name
+
+    def vision_capability_snapshot(self) -> dict[str, Any]:
+        return dict(self.runtime.selected_model_vision_capability())
+
+    def _persist_chat_attachments(
+        self,
+        attachments: Iterable[Any],
+    ) -> tuple[dict[str, Any], ...]:
+        submitted = tuple(attachments)
+        if not submitted:
+            return ()
+        capability = self.vision_capability_snapshot()
+        if not bool(capability.get("supported")):
+            raise ValueError(
+                "Image input is unavailable for the selected model: "
+                + str(capability.get("reason") or "vision probe did not pass")
+            )
+        mime_extensions = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }
+        attachment_root = (
+            self.runtime.workspace
+            / ".coding-agent"
+            / "chat-attachments"
+            / hashlib.sha256(self.session_id.encode("utf-8")).hexdigest()[:16]
+        )
+        attachment_root.mkdir(parents=True, exist_ok=True)
+        stored: list[dict[str, Any]] = []
+        for raw in submitted:
+            item = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+            mime_type = str(item.get("mime_type") or "")
+            if mime_type not in mime_extensions:
+                raise ValueError(f"Unsupported image type: {mime_type or 'unknown'}")
+            try:
+                payload = base64.b64decode(
+                    str(item.get("data_base64") or ""),
+                    validate=True,
+                )
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError("Image attachment is not valid base64 data.") from exc
+            if not payload or len(payload) > 20 * 1024 * 1024:
+                raise ValueError("Each image must be between 1 byte and 20 MB.")
+            signature_valid = {
+                "image/png": payload.startswith(b"\x89PNG\r\n\x1a\n"),
+                "image/jpeg": payload.startswith(b"\xff\xd8\xff"),
+                "image/gif": payload.startswith((b"GIF87a", b"GIF89a")),
+                "image/webp": (
+                    len(payload) >= 12
+                    and payload.startswith(b"RIFF")
+                    and payload[8:12] == b"WEBP"
+                ),
+            }[mime_type]
+            if not signature_valid:
+                raise ValueError(
+                    f"{Path(str(item.get('filename') or 'image')).name} does not match {mime_type}."
+                )
+            digest = hashlib.sha256(payload).hexdigest()
+            relative = (
+                Path(".coding-agent")
+                / "chat-attachments"
+                / hashlib.sha256(self.session_id.encode("utf-8")).hexdigest()[:16]
+                / f"{digest}{mime_extensions[mime_type]}"
+            ).as_posix()
+            target = (self.runtime.workspace / relative).resolve(strict=False)
+            if not target.is_relative_to(self.runtime.workspace):
+                raise ValueError("Attachment storage escaped the workspace.")
+            if not target.exists():
+                target.write_bytes(payload)
+            row = self.store.save_chat_attachment(
+                attachment_id=f"chat-image-{uuid.uuid4().hex}",
+                session_id=self.session_id,
+                filename=Path(str(item.get("filename") or target.name)).name,
+                mime_type=mime_type,
+                byte_size=len(payload),
+                sha256=digest,
+                storage_path=relative,
+                model_fingerprint=str(capability.get("model_fingerprint") or ""),
+            )
+            stored.append(row)
+        return tuple(stored)
+
+    def submit_chat_message(
+        self,
+        text: str,
+        attachments: Iterable[Any] = (),
+    ) -> dict[str, Any]:
+        """Accept one Web message through the route-neutral runtime path."""
+
+        display_value = str(text or "").strip()
+        stored_attachments = self._persist_chat_attachments(attachments)
+        if not display_value and not stored_attachments:
+            raise ValueError("Write a message before sending it.")
+        attachment_manifest = [
+            {
+                "id": str(item["id"]),
+                "filename": str(item["filename"]),
+                "mime_type": str(item["mime_type"]),
+                "byte_size": int(item["byte_size"]),
+                "sha256": str(item["sha256"]),
+                "path": str(item["storage_path"]),
+            }
+            for item in stored_attachments
+        ]
+        value = display_value
+        if attachment_manifest:
+            value = (
+                (display_value + "\n\n" if display_value else "")
+                + "USER IMAGE ATTACHMENTS (selected-model vision probe passed):\n"
+                + "\n".join(
+                    f"- {item['path']} ({item['mime_type']}, sha256={item['sha256']})"
+                    for item in attachment_manifest
+                )
+                + "\nInspect these exact images with inspect_images before making visual claims."
+            )
+        chat_message = {
+            "role": "user",
+            "content": display_value or f"Attached {len(attachment_manifest)} image(s).",
+            "attachments": attachment_manifest,
+        }
+        attachment_ids = tuple(item["id"] for item in attachment_manifest)
+
+        def consume_accepted_attachments() -> None:
+            self.store.consume_chat_attachments(self.session_id, attachment_ids)
+
+        if not self._chat_turn_lock.acquire(blocking=False):
+            raise ValueError("A message is already being handled. Wait for the current turn to finish.")
+        try:
+            question = self._pending_question()
+            if question is not None:
+                self.store.append_chat_message(
+                    self.session_id,
+                    chat_message,
+                )
+                source = str(question.get("source") or "plan")
+                question_id = str(question.get("id") or "")
+                if source == "intake":
+                    result = self.runtime.answer_intake_question(question_id, value)
+                elif source == "ultra":
+                    result = self.runtime.answer_ultra_question(question_id, value)
+                else:
+                    result = self.runtime.answer_plan_question(question_id, value)
+                consume_accepted_attachments()
+                return {
+                    "accepted": True,
+                    "kind": "answer",
+                    "status": str(getattr(result, "status", "answered")),
+                    "message": str(getattr(result, "message", "Answer saved.")),
+                }
+
+            goal = self.runtime.active_goal()
+            if goal is not None:
+                self.store.append_chat_message(
+                    self.session_id,
+                    chat_message,
+                )
+                plan = self.runtime.latest_plan()
+                if (
+                    goal.status is GoalStatus.AWAITING_PLAN_APPROVAL
+                    and plan is not None
+                    and plan.status is PlanStatus.PENDING_APPROVAL
+                    and is_unambiguous_plan_approval(value)
+                ):
+                    approved = self.approve_plan(plan.revision)
+                    consume_accepted_attachments()
+                    return {
+                        "accepted": True,
+                        "kind": "approve_plan",
+                        "status": approved.get("goal_status", "running"),
+                        "message": f"Plan r{plan.revision} approved. Work is starting.",
+                    }
+                was_paused = goal.status is GoalStatus.PAUSED
+                resume_requested = self.runtime._guidance_requests_resume(value)
+                evidence = self.runtime.add_guidance(value)
+                current_goal = self.runtime.active_goal()
+                consume_accepted_attachments()
+                self.events.publish(
+                    "guidance.received.local_web",
+                    "Guidance was added from Chat.",
+                    session_id=self.session_id,
+                    goal_id=goal.id,
+                    evidence_id=getattr(evidence, "id", ""),
+                    source="local_web",
+                    actor="user",
+                )
+                return {
+                    "accepted": True,
+                    "kind": "resume" if was_paused and resume_requested else "guidance",
+                    "status": (
+                        current_goal.status.value
+                        if current_goal is not None
+                        else goal.status.value
+                    ),
+                    "message": (
+                        "Saved checkpoint resumed without restarting completed work."
+                        if was_paused
+                        and resume_requested
+                        and current_goal is not None
+                        and current_goal.status is not GoalStatus.PAUSED
+                        else (
+                            "Continue was understood, but this checkpoint still needs recovery attention."
+                            if was_paused and resume_requested
+                            else "Guidance added to the active task."
+                        )
+                    ),
+                }
+
+            decision, result = self.runtime.route_input(
+                value,
+                user_message=chat_message,
+            )
+            consume_accepted_attachments()
+            return {
+                "accepted": True,
+                "kind": str(getattr(getattr(decision, "kind", None), "value", "chat")),
+                "status": str(getattr(result, "status", "routed")),
+                "message": str(getattr(result, "message", "Message handled.")),
+            }
+        finally:
+            self._chat_turn_lock.release()
 
     @staticmethod
     def _history_item(event: Any) -> dict[str, Any]:
@@ -556,7 +1091,10 @@ class CoreWebAdapter:
             # complete sequence group on reconnect.
             "sequence": max(1, int(sequence or 0)),
             "content_revision": max(0, int(content_revision or 0)),
-            "created_at": str(created_at or _iso_now()),
+            # A thread projection must be idempotent. Using wall-clock time as
+            # a fallback made identical polls differ and could make an old
+            # synthetic message appear newer than a completion boundary.
+            "created_at": str(created_at or "1970-01-01T00:00:00+00:00"),
             "payload": dict(payload or {}),
         }
 
@@ -575,15 +1113,29 @@ class CoreWebAdapter:
 
         cursor = max(0, int(after_sequence))
         page_limit = min(max(int(limit), 1), 500)
+        goal = self._workspace_goal()
         runtime_snapshot = self.runtime.workflow_runtime_snapshot()
         content_revision = int(runtime_snapshot.content_revision or 0)
+        # ``list_events(None)`` means every event in the project database.  A
+        # brand-new task used to take that path and consequently rendered tool
+        # runs and planning steps from an unrelated, older session.  A thread
+        # without a Goal has no durable workflow events by definition.
+        events = (
+            self.store.list_events(
+                goal.id,
+                after_sequence=0,
+                limit=2_000,
+            )
+            if goal is not None
+            else []
+        )
         activity_sequence = int(
             max(
                 int(runtime_snapshot.activity_sequence or 0),
-                int(self.store.latest_event_sequence() or 0),
+                0,
+                *(int(event.sequence or 0) for event in events),
             )
         )
-        goal = self._workspace_goal()
         items: list[dict[str, Any]] = []
         try:
             session_record = self.store.get_workflow_session(self.session_id)
@@ -596,9 +1148,17 @@ class CoreWebAdapter:
             text = str(value or "").strip()
             return text or fallback
 
+        durable_created_at = stable_timestamp(
+            goal.created_at if goal is not None else None,
+            (
+                min(event.created_at for event in events).isoformat()
+                if events
+                else "1970-01-01T00:00:00+00:00"
+            ),
+        )
         session_created_at = stable_timestamp(
             session_record.get("created_at"),
-            _iso_now(),
+            durable_created_at,
         )
         session_updated_at = stable_timestamp(
             session_record.get("updated_at"),
@@ -641,6 +1201,17 @@ class CoreWebAdapter:
                 "role": role,
                 "content": str(message.get("content") or "")[:20_000],
             }
+            if isinstance(message.get("attachments"), list):
+                payload["attachments"] = [
+                    {
+                        key: attachment.get(key)
+                        for key in (
+                            "id", "filename", "mime_type", "byte_size", "sha256", "path"
+                        )
+                    }
+                    for attachment in message["attachments"][:8]
+                    if isinstance(attachment, Mapping)
+                ]
             for key in ("name", "id", "tool_call_id"):
                 if message.get(key) is not None:
                     payload[key] = str(message[key])[:500]
@@ -650,16 +1221,11 @@ class CoreWebAdapter:
                     item_id,
                     sequence,
                     content_revision,
-                    str(entry.get("created_at") or _iso_now()),
+                    stable_timestamp(entry.get("created_at"), session_created_at),
                     payload,
                 )
             )
 
-        events = self.store.list_events(
-            goal.id if goal is not None else None,
-            after_sequence=0,
-            limit=2_000,
-        )
         plan_sequence = 0
         for event in events:
             event_type = str(event.event_type or "")
@@ -708,11 +1274,93 @@ class CoreWebAdapter:
                     )
                 )
 
+        if goal is not None:
+            reasoning_event_sequences: dict[str, int] = {}
+            for event in events:
+                if str(event.entity_type or "") != "reasoning_cycle":
+                    continue
+                cycle_id = str(event.entity_id or "")
+                if cycle_id:
+                    reasoning_event_sequences[cycle_id] = max(
+                        reasoning_event_sequences.get(cycle_id, 0),
+                        int(event.sequence or 0),
+                    )
+            for cycle in self.store.list_reasoning_cycles(
+                self.session_id,
+                goal_id=goal.id,
+                limit=500,
+            ):
+                links = self.store.list_reasoning_cycle_links(cycle.id)
+                items.append(
+                    self._thread_item(
+                        "reasoning_cycle",
+                        f"reasoning:{cycle.id}",
+                        reasoning_event_sequences.get(cycle.id, activity_sequence),
+                        int(cycle.version),
+                        cycle.created_at.isoformat(),
+                        {
+                            "cycle_id": cycle.id,
+                            "actor": cycle.actor_id,
+                            "actor_kind": cycle.actor_kind,
+                            "task_id": cycle.task_id,
+                            "decision": cycle.intent,
+                            "basis": cycle.basis,
+                            "execution_mode": cycle.execution_mode,
+                            "target": cycle.target,
+                            "expected_evidence": cycle.expected_evidence,
+                            "verification": cycle.verification_strategy,
+                            "state": cycle.state.value,
+                            "active": cycle.state.value
+                            not in {"confirmed", "partial", "failed", "superseded"},
+                            "action_count": cycle.action_count,
+                            "actions": [dict(item) for item in links],
+                            "observed_result": cycle.observed_result,
+                            "evidence_refs": list(cycle.evidence_refs),
+                            "verdict": cycle.verdict,
+                            "next_decision": cycle.next_decision,
+                            "completed_at": (
+                                cycle.completed_at.isoformat()
+                                if cycle.completed_at is not None
+                                else None
+                            ),
+                        },
+                    )
+                )
+
         # Context is the shared recovery authority for both the plan and the
         # thread.  Read it before projecting either item so a saved provider
         # boundary cannot produce a second, empty "Plan" checkpoint.
         context = self.workspace_context()
-        recovery = context.get("provider_recovery")
+        recovery_candidate = context.get("provider_recovery")
+        recovery_required_action = context.get("required_action")
+        recovery_attention = context.get("attention")
+        recovery_runtime = context.get("runtime")
+        recovery_is_current = bool(
+            isinstance(recovery_candidate, Mapping)
+            and recovery_candidate
+            and (
+                (
+                    isinstance(recovery_attention, Mapping)
+                    and str(recovery_attention.get("eyebrow") or "").casefold()
+                    == "recovering"
+                )
+                or (
+                    isinstance(recovery_runtime, Mapping)
+                    and str(recovery_runtime.get("phase") or "").casefold()
+                    == "recovering"
+                )
+                or (
+                    isinstance(recovery_required_action, Mapping)
+                    and str(recovery_required_action.get("kind") or "").casefold()
+                    in {"retry", "switch_model"}
+                )
+            )
+        )
+        # Provider recovery metadata is durable history, so it can outlive the
+        # boundary it described.  Do not project that old state as the newest
+        # conversation item once a more recent approval/question owns the UI.
+        # The record remains available in tracing and workspace diagnostics.
+        recovery = recovery_candidate if recovery_is_current else None
         has_recovery = isinstance(recovery, Mapping) and bool(recovery)
 
         plan_payload: dict[str, Any] | None = None
@@ -732,6 +1380,7 @@ class CoreWebAdapter:
                         for path in task.get("expected_files") or []
                     ],
                     "capability_envelope": dict(snapshot.get("capability_envelope") or {}),
+                    "capabilities": dict(snapshot.get("capabilities") or {}),
                 }
         except Exception:
             plan_payload = None
@@ -746,6 +1395,12 @@ class CoreWebAdapter:
         # below.  Keeping the synthetic empty plan beside it made the same
         # checkpoint appear twice and invited users to reopen a dead surface.
         if plan_payload is not None and (not has_recovery or plan_is_material):
+            required_action = context.get("required_action")
+            plan_payload["actionable"] = bool(
+                isinstance(required_action, Mapping)
+                and required_action.get("kind") == "approve_plan"
+                and plan_payload.get("capabilities", {}).get("can_approve")
+            )
             revision = plan_payload.get("revision") or "pending"
             items.append(
                 self._thread_item(
@@ -770,7 +1425,7 @@ class CoreWebAdapter:
                     f"approval:pending:{fingerprint}",
                     int(approval.get("requested_sequence") or activity_sequence),
                     content_revision,
-                    _iso_now(),
+                    session_updated_at,
                     {
                         "pending": True,
                         "tool": str(approval.get("tool") or ""),
@@ -818,7 +1473,7 @@ class CoreWebAdapter:
                     f"changes:{checkpoint}",
                     activity_sequence,
                     content_revision,
-                    _iso_now(),
+                    session_updated_at,
                     review_payload,
                 )
             )
@@ -828,7 +1483,7 @@ class CoreWebAdapter:
                     f"review:{checkpoint}",
                     activity_sequence,
                     content_revision,
-                    _iso_now(),
+                    session_updated_at,
                     {
                         "checkpoint_id": checkpoint,
                         "status": review_payload.get("status"),
@@ -838,7 +1493,16 @@ class CoreWebAdapter:
             )
 
         recovery_state = str((recovery or {}).get("state") or "").casefold() if isinstance(recovery, Mapping) else ""
+        automatic_recovery = bool(
+            isinstance(recovery, Mapping)
+            and (
+                recovery.get("auto_resumable")
+                or recovery_state in {"recovering", "retrying", "waiting"}
+            )
+        )
         raw_status_reason = str(runtime_snapshot.reason or "").strip()
+        model_use_raw = (context.get("runtime") or {}).get("model_use")
+        model_use = dict(model_use_raw) if isinstance(model_use_raw, Mapping) else {}
         status_reason = _public_workflow_reason(
             raw_status_reason,
             failure_kind=str(
@@ -849,28 +1513,97 @@ class CoreWebAdapter:
             local=str((context.get("runtime") or {}).get("execution_class") or "").casefold() == "local",
         ) if raw_status_reason else ""
         if has_recovery:
+            stage = str((recovery or {}).get("stage") or "saved stage").replace("_", " ")
+            attempt = int(
+                (recovery or {}).get("attempts")
+                or (recovery or {}).get("attempt")
+                or 1
+            )
+            selected_model = str((recovery or {}).get("model") or runtime_snapshot.model or "the selected model")
             status_reason = (
-                "Retrying the saved checkpoint; your original request is preserved."
-                if recovery_state in {"retrying", "waiting", "paused", "recovering"}
-                else "The saved checkpoint is preserved and ready for recovery."
+                f"Recovering {stage}, attempt {attempt}, with {selected_model}. "
+                "The original request and accepted checkpoint are preserved."
+                if automatic_recovery
+                else "The original request is preserved at this genuine recovery boundary."
             )
         elif not status_reason:
-            status_reason = (
-                "No worker is active at the saved checkpoint."
-                if runtime_snapshot.phase == "paused"
-                else f"Execution is using {runtime_snapshot.provider or 'the selected provider'}/{runtime_snapshot.model or 'model'}."
+            selected_identity = (
+                f"{runtime_snapshot.provider or 'the selected provider'}/"
+                f"{runtime_snapshot.model or 'model'}"
             )
+            if runtime_snapshot.phase == "paused":
+                status_reason = "No worker is active at the saved checkpoint."
+            elif str(model_use.get("state") or "") == "request_started":
+                status_reason = f"Execution sent a request to {selected_identity}."
+            elif str(model_use.get("state") or "") == "request_failed":
+                status_reason = (
+                    f"{selected_identity} returned earlier responses, but its latest "
+                    "provider request failed before a new usable response was received."
+                    if bool(model_use.get("has_successful_response"))
+                    else (
+                        f"{selected_identity} remains selected, but its latest provider "
+                        "request failed before a usable response was received."
+                    )
+                )
+            elif bool(model_use.get("has_successful_response")):
+                status_reason = (
+                    f"Execution has received a response from {selected_identity}; "
+                    "later contract validation is reported separately."
+                )
+            else:
+                status_reason = (
+                    f"{selected_identity} is selected; no successful provider response "
+                    "has been recorded yet."
+                )
         status_payload = {
-            "phase": runtime_snapshot.phase,
+            "phase": "recovering" if automatic_recovery else runtime_snapshot.phase,
             # The Goal row records control-plane intent; the runtime phase is
             # the evidence-backed liveness projection.  A stale RUNNING Goal
             # at a boundary must not make the Web feed claim work is active.
-            "status": runtime_snapshot.phase,
+            "status": "recovering" if automatic_recovery else runtime_snapshot.phase,
             "liveness": runtime_snapshot.liveness,
             "model": runtime_snapshot.model,
             "provider": runtime_snapshot.provider,
             "waiting_on": runtime_snapshot.waiting_on,
             "reason": status_reason,
+            "attempt": (
+                int((recovery or {}).get("attempts") or (recovery or {}).get("attempt") or 0)
+                if isinstance(recovery, Mapping)
+                else 0
+            ),
+            "stage": (
+                str((recovery or {}).get("stage") or "")
+                if isinstance(recovery, Mapping)
+                else ""
+            ),
+            "strategy": (
+                str(
+                    (recovery or {}).get("recovery_disposition")
+                    or (recovery or {}).get("strategy")
+                    or ""
+                )
+                if isinstance(recovery, Mapping)
+                else ""
+            ),
+            "current_model": (
+                str((recovery or {}).get("model") or runtime_snapshot.model or "")
+                if isinstance(recovery, Mapping)
+                else str(runtime_snapshot.model or "")
+            ),
+            "next_model": (
+                str(
+                    (recovery or {}).get("next_model")
+                    or (recovery or {}).get("next_cloud_model")
+                    or ""
+                )
+                if isinstance(recovery, Mapping)
+                else ""
+            ),
+            "retry_not_before": (
+                (recovery or {}).get("retry_not_before")
+                if isinstance(recovery, Mapping)
+                else None
+            ),
             "activity_sequence": activity_sequence,
         }
         items.append(
@@ -888,7 +1621,7 @@ class CoreWebAdapter:
                 self._thread_item(
                     "completion",
                     f"completion:{goal.id}",
-                    activity_sequence,
+                    plan_sequence or activity_sequence,
                     content_revision,
                     goal.updated_at.isoformat(),
                     {
@@ -954,18 +1687,43 @@ class CoreWebAdapter:
                 (goal.updated_at for goal in goals),
                 default=datetime.now(timezone.utc),
             ).isoformat()
+        current_workspace = _resolve_project(self.runtime.workspace)
+        project_options = self.project_options_snapshot()
+        current_chats = self._current_project_chats(workflow_sessions, current)
+        projects: list[dict[str, Any]] = []
+        for item in project_options.get("recent", ()):
+            try:
+                project_path = _resolve_project(str(item.get("path") or ""))
+            except (OSError, RuntimeError, ValueError):
+                continue
+            chats = (
+                current_chats
+                if project_path == current_workspace
+                else self._saved_project_chats(project_path)
+            )
+            projects.append({
+                "id": str(project_path),
+                "name": str(item.get("name") or project_path.name),
+                "path": str(project_path),
+                "active": project_path == current_workspace,
+                "running": bool(_owner_url(project_path)),
+                "chats": chats,
+                "chat_count": len(chats),
+                "session_mode": (
+                    _public_interaction_mode(session.get("session_mode") or "normal")
+                    if project_path == current_workspace
+                    else "execution"
+                ),
+                "updated_at": (
+                    updated_at
+                    if project_path == current_workspace
+                    else str(item.get("last_opened") or "")
+                ),
+            })
+        projects.sort(key=lambda item: (not item["active"], item["name"].casefold()))
         return {
             "session_id": self.session_id,
-            "projects": [
-                {
-                    "id": self.session_id,
-                    "name": self.runtime.workspace.name,
-                    "path": str(self.runtime.workspace),
-                    "active": True,
-                    "session_mode": _public_interaction_mode(session.get("session_mode") or "normal"),
-                    "updated_at": updated_at,
-                }
-            ],
+            "projects": projects,
             "sessions": [
                 {
                     "id": str(item["id"]),
@@ -1003,6 +1761,118 @@ class CoreWebAdapter:
             "pinned": [],
             "archived": [],
         }
+
+    @staticmethod
+    def _chat_title(state: Mapping[str, Any], objective: Any) -> str:
+        return (
+            " ".join(str(state.get("session_title") or "").split())
+            or " ".join(str(objective or "").split())
+        )[:240]
+
+    def _current_project_chats(
+        self,
+        workflow_sessions: Iterable[Mapping[str, Any]],
+        current_goal: Any | None,
+    ) -> list[dict[str, Any]]:
+        """Group real session titles under the current folder—not the folder name."""
+
+        chats: list[dict[str, Any]] = []
+        for item in workflow_sessions:
+            chat_session_id = str(item.get("id") or "")
+            state = dict(item.get("state") or {})
+            objective = item.get("goal_objective")
+            status = item.get("goal_status") or item.get("run_state") or "idle"
+            if chat_session_id == self.session_id and current_goal is not None:
+                objective = objective or getattr(current_goal, "objective", "")
+                status = getattr(getattr(current_goal, "status", None), "value", status)
+            title = self._chat_title(state, objective)
+            # Starting the runtime creates a session envelope before the user
+            # writes anything. Do not manufacture a chat named after the
+            # project folder for that empty envelope.
+            if not title:
+                continue
+            chats.append({
+                "id": chat_session_id,
+                "title": title,
+                "status": str(status),
+                "active": chat_session_id == self.session_id,
+                "updated_at": str(item.get("goal_updated_at") or item.get("updated_at") or ""),
+            })
+        return chats[:20]
+
+    def _saved_project_chats(self, workspace: Path) -> list[dict[str, Any]]:
+        """Read compact chat history from another project without opening it.
+
+        The other project's SQLite journal stays read-only. A short file-signature
+        cache keeps the five-second sidebar refresh cheap even with many projects.
+        """
+
+        database = workspace / ".coding-agent" / "state.db"
+        if not database.is_file():
+            return []
+        wal = database.with_name(database.name + "-wal")
+        try:
+            db_stat = database.stat()
+            wal_stat = wal.stat() if wal.is_file() else None
+            signature = (
+                int(db_stat.st_mtime_ns), int(db_stat.st_size),
+                int(wal_stat.st_mtime_ns) if wal_stat else 0,
+                int(wal_stat.st_size) if wal_stat else 0,
+            )
+        except OSError:
+            return []
+        key = os.path.normcase(str(workspace))
+        cached = self._project_chat_cache.get(key)
+        if cached and cached[0] == signature and time.monotonic() - cached[1] < 10:
+            return [dict(item) for item in cached[2]]
+
+        chats: list[dict[str, Any]] = []
+        connection: sqlite3.Connection | None = None
+        try:
+            connection = sqlite3.connect(
+                f"{database.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=0.25,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            rows = connection.execute(
+                "SELECT session.id,session.state_json,session.run_state,session.updated_at,"
+                "(SELECT goal.objective FROM goals AS goal WHERE goal.session_id=session.id "
+                " ORDER BY goal.updated_at DESC,goal.id DESC LIMIT 1) AS goal_objective,"
+                "(SELECT goal.status FROM goals AS goal WHERE goal.session_id=session.id "
+                " ORDER BY goal.updated_at DESC,goal.id DESC LIMIT 1) AS goal_status,"
+                "(SELECT goal.updated_at FROM goals AS goal WHERE goal.session_id=session.id "
+                " ORDER BY goal.updated_at DESC,goal.id DESC LIMIT 1) AS goal_updated_at "
+                "FROM workflow_sessions AS session "
+                "ORDER BY COALESCE(goal_updated_at,session.updated_at) DESC,session.id LIMIT 40"
+            ).fetchall()
+            for row in rows:
+                try:
+                    state_value = json.loads(str(row["state_json"] or "{}"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    state_value = {}
+                state = state_value if isinstance(state_value, Mapping) else {}
+                title = self._chat_title(state, row["goal_objective"])
+                if not title:
+                    continue
+                chats.append({
+                    "id": str(row["id"]),
+                    "title": title,
+                    "status": str(row["goal_status"] or row["run_state"] or "idle"),
+                    "active": False,
+                    "updated_at": str(row["goal_updated_at"] or row["updated_at"] or ""),
+                })
+                if len(chats) >= 20:
+                    break
+        except (OSError, ValueError, sqlite3.Error):
+            chats = []
+        finally:
+            if connection is not None:
+                connection.close()
+        frozen = tuple(dict(item) for item in chats)
+        self._project_chat_cache[key] = (signature, time.monotonic(), frozen)
+        return [dict(item) for item in frozen]
 
     def inspector_snapshot(self, section: str | None = None) -> dict[str, Any]:
         """Project the durable environment details for the right Inspector."""
@@ -1168,6 +2038,28 @@ class CoreWebAdapter:
         )
         if not current_id:
             current_id = f"{self.runtime.provider_name}:{self.runtime.model_name}"
+        model_rows = [
+            {
+                **item.to_dict(),
+                "display_name": item.display_name,
+                "selected": item.id == current_id,
+            }
+            for item in models
+        ]
+        if not any(str(item.get("id") or "") == current_id for item in model_rows):
+            model_rows.append({
+                "id": current_id,
+                "provider": self.runtime.provider_name,
+                "model": self.runtime.model_name,
+                "execution_class": self.runtime.execution_class,
+                "host": None,
+                "capabilities": ["tools"],
+                "label": None,
+                "source": "current_runtime",
+                "metadata": {},
+                "display_name": f"{self.runtime.model_name} ({self.runtime.provider_name})",
+                "selected": True,
+            })
         goal = self._workspace_goal()
         safe_checkpoint = not bool(
             goal is not None
@@ -1189,14 +2081,7 @@ class CoreWebAdapter:
         return {
             "current_id": current_id,
             "safe_checkpoint": safe_checkpoint,
-            "models": [
-                {
-                    **item.to_dict(),
-                    "display_name": item.display_name,
-                    "selected": item.id == current_id,
-                }
-                for item in models
-            ],
+            "models": model_rows,
             "diagnostics": [
                 {"source": item.source, "message": item.message}
                 for item in catalog.diagnostics
@@ -1322,10 +2207,49 @@ class CoreWebAdapter:
             if not callable(resume):
                 raise ValueError("saved workflow cannot be retried")
             resume()
+        elif action == "replan":
+            if goal is None:
+                raise ValueError("there is no active workflow to replan")
+            guidance = [
+                item.summary
+                for item in self.store.list_evidence(goal.id, kind="guidance")
+                if str(item.summary or "").strip()
+            ]
+            feedback = str(request.value or "").strip()
+            if not feedback and guidance:
+                feedback = "User guidance history (oldest to newest):\n- " + "\n- ".join(
+                    guidance[-8:]
+                )
+            if not feedback:
+                feedback = "Revise the master plan from the saved failure evidence."
+            # This action is exposed only after the user has saved explicit
+            # guidance at a blocked boundary. Treat those named paths/effects
+            # as user-authorized evidence-bound scope repair; the resulting
+            # expanded revision still returns to Plan Studio for approval.
+            self.runtime.replan_ultra(
+                feedback,
+                allow_scope_expansion=bool(guidance or request.value),
+            )
+            action_message = "A revised master plan is being prepared from the saved guidance."
         elif action == "resume":
             self.runtime.resume()
         elif action == "pause":
-            self.runtime.pause("paused from Workspace")
+            runtime_snapshot = self.runtime.workflow_runtime_snapshot()
+            control = self._runtime_control_snapshot(goal, runtime_snapshot)
+            if not control["can_pause"]:
+                if control["state"] == "waiting_for_command":
+                    raise ValueError(
+                        "The current command must finish before work can be paused safely."
+                    )
+                if control["state"] == "pause_pending":
+                    action_message = "Pause is already queued for the next saved checkpoint."
+                else:
+                    raise ValueError("The workflow is not at a pausable execution state.")
+            else:
+                self.runtime.request_pause("paused from Workspace")
+                action_message = (
+                    "Pause requested. Work will stop at the next saved checkpoint."
+                )
         elif action == "stop":
             self.runtime.stop_now()
         elif action == "switch_model":
@@ -1338,8 +2262,36 @@ class CoreWebAdapter:
                 raise ValueError("That model is no longer available. Refresh the model list.")
             provider = descriptor.create_provider()
             setattr(provider, "reasoning_effort", self.runtime.reasoning_effort)
+            pending_raw = self.store.get_workflow_session(self.session_id).get(
+                "state", {}
+            ).get("pending_semantic_turn")
+            pending_semantic_wait = bool(
+                goal is None
+                and isinstance(pending_raw, Mapping)
+                and str(pending_raw.get("status") or "").casefold()
+                == "awaiting_provider"
+            )
+            resume_after_switch = pending_semantic_wait or bool(
+                goal is not None
+                and goal.status in {GoalStatus.RECOVERING, GoalStatus.BLOCKED}
+                and str(goal.metadata.get("waiting_on") or "").casefold()
+                in {"recovery", "provider", "model"}
+                and (
+                    goal.status is GoalStatus.BLOCKED
+                    or not bool(goal.metadata.get("auto_retryable"))
+                )
+            )
             self.runtime.replace_provider(provider, descriptor)
-            action_message = f"Model changed to {descriptor.provider}/{descriptor.model}."
+            if resume_after_switch:
+                self.runtime.resume()
+            action_message = (
+                f"Model changed to {descriptor.provider}/{descriptor.model}."
+                + (
+                    " Workflow resumed from the saved stage."
+                    if resume_after_switch
+                    else ""
+                )
+            )
         elif action == "reconfigure_protection":
             provider_name = str(request.value or request.target_id or "").strip().casefold()
             if provider_name not in {"github", "local_git", "snapshot"}:
@@ -1389,6 +2341,33 @@ class CoreWebAdapter:
             except RuntimeError as exc:
                 raise ValueError(str(exc)) from exc
             action_message = f"Project workflow default set to {'Ultra Plan' if actual == 'plan' else 'Execution'}."
+        elif action == "reconfigure_access":
+            requested = AccessLevel.parse(
+                str(request.value or request.target_id or "").strip().casefold()
+            )
+            active = self.runtime.active_goal()
+            if active is not None and active.status in {
+                GoalStatus.RUNNING,
+                GoalStatus.VERIFYING,
+                GoalStatus.REVIEWING,
+                GoalStatus.RECOVERING,
+            }:
+                raise ValueError("Access can change only at a safe checkpoint.")
+            sandbox = (
+                self.runtime.permission_adapter.sandbox
+                if self.runtime.permission_adapter is not None
+                else DockerSandbox()
+            )
+            self.runtime.replace_permission_adapter(PermissionAdapter(requested, sandbox))
+            if requested is AccessLevel.FULL:
+                self.runtime.set_session_tool_permissions(True)
+                self.runtime.set_sleep_mode(True, policy="full")
+                action_message = "Full access selected for this project session."
+            else:
+                self.runtime.set_session_tool_permissions(False)
+                if self.runtime.sleep_mode_policy() == "full":
+                    self.runtime.set_sleep_mode(False)
+                action_message = "Normal access selected; risky actions will ask first."
         elif action == "reconfigure_concurrency":
             try:
                 requested = int(str(request.value or request.target_id or "").strip())
@@ -1657,14 +2636,11 @@ class CoreWebAdapter:
                 "created_at": None,
             }
         output = dict(raw)
-        run_state = str(session.get("run_state") or "idle").casefold()
         stored_status = str(output.get("status") or "ready").casefold()
-        if run_state in {"blocked", "failed"}:
-            display_status = "needs_attention"
-        elif run_state in {"planning", "executing", "reviewing", "verifying"}:
-            display_status = "working"
-        else:
-            display_status = stored_status
+        # "Latest output" describes that immutable handoff, not the liveness
+        # of a later chat turn.  Reusing session.run_state here made a finished
+        # artifact flip back to Working or Needs attention during unrelated work.
+        display_status = stored_status
         message = str(output.get("message") or "")
         sanitizer = getattr(self.runtime, "_sanitize_completed_action_text", None)
         if display_status == "ready" and callable(sanitizer):
@@ -1724,8 +2700,119 @@ class CoreWebAdapter:
             raise NotFoundError("output asset is no longer available")
         return candidate
 
+    def _runtime_control_snapshot(
+        self,
+        goal: Any,
+        runtime_snapshot: Any,
+    ) -> dict[str, Any]:
+        """Project one truthful pause/resume state for every local UI.
+
+        A model/coordinator pass can be recomputed from its durable input, so it
+        is cooperatively pausable.  An in-flight shell or process boundary must
+        reach its terminal result first; interrupting it would make the saved
+        checkpoint lie about external side effects.
+        """
+
+        phase = str(getattr(runtime_snapshot, "phase", "") or "").casefold()
+        waiting_on = str(
+            getattr(runtime_snapshot, "waiting_on", "") or ""
+        ).casefold()
+        last_tool = str(
+            getattr(runtime_snapshot, "last_tool", "") or ""
+        ).casefold()
+        running_tools: list[str] = []
+        if goal is not None:
+            try:
+                running_tools = [
+                    str(item.get("tool_name") or "").strip().casefold()
+                    for item in self.store.list_actions(goal.id, status="running")
+                    if str(item.get("tool_name") or "").strip()
+                ]
+            except Exception:
+                running_tools = []
+
+        non_interruptible_tools = {
+            "run_command",
+            "run_bash",
+            "install_dependencies",
+            "start_process",
+            "stop_process",
+        }
+        blocking_tool = next(
+            (name for name in running_tools if name in non_interruptible_tools),
+            "",
+        )
+        if (
+            not blocking_tool
+            and last_tool in non_interruptible_tools
+            and waiting_on in {"tool", "process"}
+        ):
+            blocking_tool = last_tool
+
+        pause_pending = bool(
+            goal is not None and goal.metadata.get("pause_requested")
+        )
+        paused = bool(
+            goal is not None
+            and goal.status is GoalStatus.PAUSED
+            and phase == "paused"
+        )
+        active = bool(
+            goal is not None
+            and goal.status
+            in {
+                GoalStatus.DISCOVERING,
+                GoalStatus.RUNNING,
+                GoalStatus.REVISING,
+                GoalStatus.VERIFYING,
+                GoalStatus.REVIEWING,
+                GoalStatus.RECOVERING,
+            }
+            and phase
+            not in {
+                "awaiting_approval",
+                "waiting_for_approval",
+                "paused",
+                "completed",
+                "ready",
+            }
+        )
+
+        if blocking_tool and active:
+            state = "waiting_for_command"
+        elif pause_pending:
+            state = "pause_pending"
+        elif paused:
+            state = "paused"
+        elif active:
+            state = "pausable"
+        else:
+            state = "idle"
+        return {
+            "state": state,
+            "active": active,
+            "can_pause": bool(active and not blocking_tool and not pause_pending),
+            "can_resume": paused,
+            "blocking_operation": blocking_tool,
+            "checkpoint": (
+                "waiting_for_command"
+                if blocking_tool and active
+                else "pending"
+                if pause_pending
+                else "saved"
+                if paused
+                else "recomputable"
+                if active
+                else "idle"
+            ),
+        }
+
     def workspace_context(self) -> dict[str, Any]:
         goal = self._workspace_goal()
+        goal_is_terminal = bool(
+            goal is not None
+            and goal.status in {GoalStatus.COMPLETED, GoalStatus.CANCELLED}
+        )
         session = self.store.get_workflow_session(self.session_id)
         session_state = dict(session.get("state") or {})
         pending_raw = session_state.get("pending_semantic_turn")
@@ -1743,9 +2830,6 @@ class CoreWebAdapter:
             and str(pending_semantic.get("status") or "").casefold()
             == "awaiting_provider"
         )
-        sleep_policy = str(
-            getattr(self.runtime, "sleep_mode_policy", lambda: "off")()
-        ).casefold()
         retry_not_before_raw = (pending_semantic or {}).get("retry_not_before")
         try:
             retry_not_before = (
@@ -1755,15 +2839,48 @@ class CoreWebAdapter:
             )
         except (TypeError, ValueError):
             retry_not_before = None
-        full_auto_retry_scheduled = bool(
+        semantic_auto_recovery = bool(
             pending_provider_boundary
-            and sleep_policy == "full"
-            and retry_not_before is not None
-            and retry_not_before > datetime.now(timezone.utc).timestamp()
+            and (
+                (pending_semantic or {}).get("auto_resumable")
+                or int((pending_semantic or {}).get("execution_retry_attempts") or 0) > 0
+                or int((pending_semantic or {}).get("full_auto_retry_attempts") or 0) > 0
+            )
         )
         runtime_snapshot = self.runtime.workflow_runtime_snapshot()
+        try:
+            runtime_heartbeat_fresh = float(runtime_snapshot.heartbeat_age) <= 60.0
+        except (TypeError, ValueError):
+            runtime_heartbeat_fresh = False
+        ultra_session = getattr(self.runtime, "ultra_session", None)
+        in_memory_worker_active = bool(
+            (ultra_session is not None and getattr(ultra_session, "running", False))
+            or getattr(self.runtime, "_active_provider_abandon", None) is not None
+        )
+        runtime_recovery_active = bool(
+            in_memory_worker_active
+            or (
+                runtime_heartbeat_fresh
+                and (
+                    str(runtime_snapshot.liveness or "").casefold()
+                    in {"starting", "working", "running", "retrying"}
+                    or str(runtime_snapshot.phase or "").casefold()
+                    in {"starting", "working", "running", "recovering", "retrying"}
+                )
+            )
+        )
+        semantic_retry_scheduled = bool(
+            retry_not_before is not None and retry_not_before > time.time()
+        )
+        # A stale retry counter is historical evidence, not live work. Once a
+        # scheduled time has passed and no worker owns the stage, expose the
+        # recovery controls instead of displaying an endless "Retrying" state.
+        semantic_auto_recovery = bool(
+            semantic_auto_recovery
+            and (semantic_retry_scheduled or runtime_recovery_active)
+        )
         tool_approval: dict[str, Any] | None = None
-        if goal is not None:
+        if goal is not None and not goal_is_terminal:
             try:
                 pending = dict(goal.metadata.get("pending_tool_approval") or {})
                 pending_fingerprint = str(pending.get("action_fingerprint") or "")
@@ -1837,7 +2954,7 @@ class CoreWebAdapter:
             required_view = "plan"
             checkpoint_id = str(pending_semantic.get("turn_id") or "") or None
             plan_badge = 1
-        elif goal is not None:
+        elif goal is not None and not goal_is_terminal:
             run = self.store.get_active_ultra_run(goal.id)
             if run is not None:
                 change_sets = self.store.list_change_sets(run.id)
@@ -1862,7 +2979,10 @@ class CoreWebAdapter:
                 plan_badge = 1
         # A durable RUNNING goal owns the truth.  A stale plan badge must not
         # make the browser claim that approval is still pending.
-        pending_question = self._pending_question()
+        # Pending boundaries are transient control-plane state.  A terminal
+        # Goal always wins over stale question, approval, review, and recovery
+        # metadata left behind by an interrupted final persistence step.
+        pending_question = None if goal_is_terminal else self._pending_question()
         pending_failure_kind = str(
             (pending_semantic or {}).get("failure_kind")
             or runtime_snapshot.failure_kind
@@ -1872,7 +2992,54 @@ class CoreWebAdapter:
         pending_is_local = isinstance(pending_envelope, Mapping) and str(
             pending_envelope.get("execution_class") or ""
         ).casefold() == "local"
-        if tool_approval is not None:
+        goal_recovery_raw = (
+            dict(goal.metadata.get("provider_recovery") or {})
+            if goal is not None
+            and not goal_is_terminal
+            and isinstance(goal.metadata.get("provider_recovery"), Mapping)
+            and goal.metadata.get("provider_recovery")
+            else (
+                dict(goal.metadata.get("harness_recovery") or {})
+                if goal is not None
+                and not goal_is_terminal
+                and isinstance(goal.metadata.get("harness_recovery"), Mapping)
+                else {}
+            )
+        )
+        goal_retry_not_before_raw = (
+            goal.metadata.get("retry_not_before") if goal is not None else None
+        )
+        try:
+            goal_retry_scheduled = bool(
+                goal_retry_not_before_raw is not None
+                and float(goal_retry_not_before_raw) > time.time()
+            )
+        except (TypeError, ValueError, OSError):
+            goal_retry_scheduled = False
+        goal_auto_recovery = bool(
+            goal is not None
+            and not str(goal.metadata.get("waiting_question") or "").strip()
+            and (goal.metadata.get("auto_retryable") or goal_recovery_raw.get("auto_resumable"))
+            and (goal_retry_scheduled or runtime_recovery_active)
+        )
+        if goal_is_terminal:
+            completed = goal.status is GoalStatus.COMPLETED
+            attention = {
+                "state": "complete" if completed else "stopped",
+                "eyebrow": "Project complete" if completed else "Workflow stopped",
+                "title": (
+                    "The workflow has finished"
+                    if completed
+                    else "The workflow is no longer running"
+                ),
+                "body": (
+                    "The final plan and execution evidence remain available for inspection."
+                    if completed
+                    else "Saved history and any recorded evidence remain available for inspection."
+                ),
+                "action": None,
+            }
+        elif tool_approval is not None:
             attention = {
                 "state": "waiting",
                 "eyebrow": "Approval required",
@@ -1905,12 +3072,12 @@ class CoreWebAdapter:
                 "action": {"label": "Open plan", "view": "plan"},
             }
         elif pending_semantic is not None:
-            if full_auto_retry_scheduled:
+            if semantic_auto_recovery:
                 attention = {
                     "state": "working",
-                    "eyebrow": "Full Auto recovery",
+                    "eyebrow": "Recovering",
                     "title": "The saved request will retry automatically",
-                    "body": "The local provider is unavailable. The exact stage is saved and Full Auto will retry it after backoff; no prompt is needed.",
+                    "body": "The exact stage is saved and Execution will retry it after backoff; no prompt or manual retry is needed.",
                     "action": {"label": "Open saved request", "view": "plan"},
                 }
             elif pending_provider_boundary:
@@ -1974,20 +3141,43 @@ class CoreWebAdapter:
                 "body": "The request will be inspected and planned. Nothing runs until you choose Approve & work.",
                 "action": {"label": "Write a plan request", "view": "plan"},
             }
-        elif goal.status is GoalStatus.COMPLETED:
+        elif goal_auto_recovery:
+            recovery_stage = str(goal_recovery_raw.get("stage") or "saved stage").replace("_", " ")
+            recovery_attempt = int(
+                goal_recovery_raw.get("attempts")
+                or goal_recovery_raw.get("attempt")
+                or goal.metadata.get("consecutive_retries")
+                or 1
+            )
+            next_retry = goal_recovery_raw.get("retry_not_before") or goal.metadata.get(
+                "retry_not_before"
+            )
+            try:
+                retry_suffix = (
+                    f" Next attempt: {datetime.fromtimestamp(float(next_retry), tz=timezone.utc).astimezone().strftime('%H:%M:%S')}."
+                    if next_retry
+                    else ""
+                )
+            except (TypeError, ValueError, OSError):
+                retry_suffix = " A bounded retry is scheduled."
             attention = {
-                "state": "complete",
-                "eyebrow": "Project complete",
-                "title": "The workflow has finished",
-                "body": "The final plan and execution evidence remain available for inspection.",
+                "state": "working",
+                "eyebrow": "Recovering",
+                "title": f"Retrying {recovery_stage}",
+                "body": (
+                    f"Attempt {recovery_attempt} with {self.runtime.model_name}. "
+                    f"{_public_workflow_reason(goal_recovery_raw.get('last_error') or goal_recovery_raw.get('reason') or goal.metadata.get('retry_reason') or '')}"
+                    f"{retry_suffix}"
+                ).strip(),
                 "action": None,
             }
         elif (
             runtime_snapshot.phase
             in {"paused", "waiting_for_approval", "awaiting_approval"}
             or (
-                goal.status in {GoalStatus.BLOCKED, GoalStatus.PAUSED}
-                and runtime_snapshot.phase not in {"working", "starting"}
+                goal.status
+                in {GoalStatus.BLOCKED, GoalStatus.PAUSED, GoalStatus.RECOVERING}
+                and not runtime_recovery_active
             )
         ):
             blocker = _public_workflow_reason(
@@ -2038,6 +3228,7 @@ class CoreWebAdapter:
             }
         elif required_view == "plan" and goal is not None:
             pending_plan = self.store.get_latest_plan(goal.id) if goal is not None else None
+            saved_guidance = bool(self.store.list_evidence(goal.id, kind="guidance"))
             required_action = {
                 "kind": "approve_plan",
                 "label": "Approve & work",
@@ -2046,15 +3237,55 @@ class CoreWebAdapter:
                 "target_view": "plan",
                 "fingerprint": str((pending_plan.fingerprint if pending_plan else "") or (goal.metadata if goal else {}).get("plan_fingerprint") or ""),
                 "owner": "user",
+                "alternatives": (
+                    [{"kind": "replan", "label": "Replan with guidance"}]
+                    if saved_guidance
+                    else []
+                ),
             }
         elif attention.get("state") == "blocked":
+            pending_refinement = bool(
+                goal is not None
+                and (
+                    any(
+                        isinstance(item, Mapping)
+                        and str(item.get("status") or "pending").casefold() == "pending"
+                        for item in goal.metadata.get("refinement_actions", ())
+                    )
+                    or bool(self.store.list_evidence(goal.id, kind="guidance"))
+                )
+            )
             verification_retry_state = dict(
                 (goal.metadata if goal is not None else {}).get(
                     "verification_retry_state"
                 )
                 or {}
             )
-            retry_exhausted = bool(verification_retry_state.get("exhausted"))
+            workflow_stage_checkpoint = dict(
+                (goal.metadata if goal is not None else {}).get(
+                    "workflow_stage_checkpoint"
+                )
+                or {}
+            )
+            quality_retry_exhausted = bool(
+                goal is not None
+                and not goal_auto_recovery
+                and str(goal.metadata.get("recovery_kind") or "").casefold()
+                == "quality"
+                and (
+                    str(goal.metadata.get("recovery_strategy") or "").casefold()
+                    == "await_cloud_or_harness_state_change"
+                    or str(
+                        workflow_stage_checkpoint.get("recovery_disposition") or ""
+                    ).casefold()
+                    == "await_cloud_or_harness_state_change"
+                    or bool(goal_recovery_raw.get("cloud_pool_exhausted"))
+                )
+            )
+            retry_exhausted = bool(
+                verification_retry_state.get("exhausted")
+                or quality_retry_exhausted
+            )
             required_action = {
                 "kind": "switch_model" if retry_exhausted else "retry",
                 "label": (
@@ -2064,7 +3295,11 @@ class CoreWebAdapter:
                 ),
                 "description": str(attention.get("body") or "Retry the saved stage."),
                 "consequence": (
-                    "The identical verification result was already reproduced. Choose a materially different model for one fresh bounded attempt."
+                    (
+                        "The bounded quality strategies and compatible provider pool are exhausted. Choose a materially different model for one fresh attempt without replaying accepted mutations."
+                        if quality_retry_exhausted
+                        else "The identical verification result was already reproduced. Choose a materially different model for one fresh bounded attempt."
+                    )
                     if retry_exhausted
                     else "The same stage resumes without replaying accepted mutations."
                 ),
@@ -2073,7 +3308,13 @@ class CoreWebAdapter:
                 "owner": "user",
                 "retry_exhausted": retry_exhausted,
                 "retry_attempts": int(
-                    verification_retry_state.get("attempts") or 0
+                    verification_retry_state.get("attempts")
+                    or (
+                        goal.metadata.get("in_scope_quality_revision_attempts")
+                        if goal is not None and quality_retry_exhausted
+                        else 0
+                    )
+                    or 0
                 ),
                 "alternatives": (
                     [
@@ -2082,6 +3323,11 @@ class CoreWebAdapter:
                     ]
                     if retry_exhausted
                     else [
+                        *(
+                            [{"kind": "replan", "label": "Replan with guidance"}]
+                            if pending_refinement
+                            else []
+                        ),
                         {"kind": "switch_model", "label": "Change model"},
                         {"kind": "inspect", "label": "Inspect details"},
                         {"kind": "stop", "label": "Keep paused"},
@@ -2109,33 +3355,56 @@ class CoreWebAdapter:
             if local_policy
             else None
         )
-        provider_recovery = (
+        provider_recovery = None if goal_is_terminal else (
             _public_provider_recovery(
-                goal.metadata.get("provider_recovery") or {},
+                goal_recovery_raw,
                 failure_kind=pending_failure_kind or str(runtime_snapshot.failure_kind or ""),
                 local=self.runtime.execution_class == "local",
             )
-            if goal is not None and isinstance(goal.metadata.get("provider_recovery"), Mapping)
+            if goal is not None and goal_recovery_raw
             else (
                 _public_provider_recovery({
-                    "state": "waiting" if full_auto_retry_scheduled else "paused",
+                    "state": "recovering" if semantic_auto_recovery else "paused",
                     "automatic_fallback": False,
-                    "full_auto_retry": full_auto_retry_scheduled,
+                    "auto_resumable": semantic_auto_recovery,
                     "full_auto_retry_attempts": int(
                         (pending_semantic or {}).get("full_auto_retry_attempts") or 0
                     ),
+                    "attempts": int(
+                        (pending_semantic or {}).get("execution_retry_attempts")
+                        or (pending_semantic or {}).get("full_auto_retry_attempts")
+                        or 0
+                    ),
+                    "stage": str((pending_semantic or {}).get("stage") or "routing"),
+                    "model": str((pending_semantic or {}).get("attempt_model") or self.runtime.model_name),
                     "retry_not_before": retry_not_before,
-                    "error": str((pending_semantic or {}).get("last_error") or ""),
+                    "last_error": str((pending_semantic or {}).get("last_error") or ""),
                 }, failure_kind=pending_failure_kind or str(runtime_snapshot.failure_kind or ""), local=pending_is_local)
                 if pending_provider_boundary
                 else None
             )
         )
+        if (
+            isinstance(provider_recovery, dict)
+            and goal is not None
+            and not goal_auto_recovery
+        ):
+            provider_recovery["auto_resumable"] = False
+            if str(provider_recovery.get("state") or "").casefold() in {
+                "recovering",
+                "retrying",
+                "waiting",
+            }:
+                provider_recovery["state"] = "paused"
         with self._lock:
             requested_view = self._requested_view
         latest_plan = self.store.get_latest_plan(goal.id) if goal is not None else None
         runtime_payload = runtime_snapshot.to_dict()
         runtime_payload["execution_class"] = self.runtime.execution_class
+        model_use_raw = session_state.get("model_use")
+        runtime_payload["model_use"] = (
+            dict(model_use_raw) if isinstance(model_use_raw, Mapping) else {}
+        )
         raw_runtime_reason = str(runtime_snapshot.reason or "").strip()
         runtime_payload["reason"] = (
             _public_workflow_reason(
@@ -2155,6 +3424,10 @@ class CoreWebAdapter:
             )
             if raw_active_operation
             else ""
+        )
+        runtime_payload["control"] = self._runtime_control_snapshot(
+            goal,
+            runtime_snapshot,
         )
         current_plan = {
             "revision": latest_plan.revision if latest_plan is not None else None,
@@ -2182,7 +3455,15 @@ class CoreWebAdapter:
         # Terminal `/todo`, the compact TUI checklist, and this Web list all
         # consume the same durable projection.  Do not independently infer
         # status from plan tasks here: Ultra work nodes supersede those rows.
-        todo_items = [dict(item) for item in runtime_snapshot.task_items]
+        # The plan is the one user approval boundary.  Its rows become an
+        # agent-owned execution checklist only after an accepted revision is
+        # active; pending plan rows are review content, not user-approved
+        # micro-actions.
+        todo_items = (
+            [dict(item) for item in runtime_snapshot.task_items]
+            if goal is not None and goal.active_plan_revision is not None
+            else []
+        )
         goal_progress = dict(runtime_snapshot.goal_progress or {})
         todo = {
             "items": todo_items,
@@ -2226,6 +3507,7 @@ class CoreWebAdapter:
                         goal.active_plan_revision
                         or (latest_plan.revision if latest_plan is not None else None)
                     ),
+                    "updated_at": goal.updated_at.isoformat(),
                 }
                 if goal is not None
                 else (
@@ -2301,7 +3583,20 @@ class CoreWebAdapter:
                     or ""
                 ),
             },
-            "history_cursor": int(self.store.latest_event_sequence()),
+            "history_cursor": int(
+                max(
+                    int(runtime_snapshot.activity_sequence or 0),
+                    0,
+                    *(
+                        int(event.sequence or 0)
+                        for event in (
+                            self.store.list_recent_events(goal.id, limit=1)
+                            if goal is not None
+                            else ()
+                        )
+                    ),
+                )
+            ),
             "local_continuation": local_continuation,
             "provider_recovery": provider_recovery,
             "project_sessions": self.sessions_index_snapshot(),
@@ -3706,8 +5001,143 @@ class CoreWebAdapter:
             }
 
     def agents_snapshot(self) -> dict[str, Any]:
-        goal = self._goal()
+        goal = self._workspace_goal()
+        if goal is None:
+            return {
+                "session_id": self.session_id,
+                "session_short": self.session_id[:8],
+                "plan_revision": None,
+                "core": None,
+                "nodes": [],
+                "agents": [],
+                "result": {
+                    "status": "empty",
+                    "summary": "",
+                    "artifacts": [],
+                    "changed_files": [],
+                },
+                "updated_at": _iso_now(),
+                "connection": "connected",
+            }
         runtime_snapshot = self.runtime.workflow_runtime_snapshot()
+        normal_plan = self.store.get_latest_plan(goal.id)
+        normal_tasks = {
+            item.id: item for item in (() if normal_plan is None else normal_plan.tasks)
+        }
+        normal_agent_rows: list[dict[str, Any]] = []
+        normal_role_counts: dict[str, int] = {}
+        for delegation in self.store.list_delegations(goal.id):
+            role_label = " ".join(
+                str(delegation.role.name or "worker").replace("_", " ").split()
+            ).title()
+            role_key = role_label.casefold()
+            normal_role_counts[role_key] = normal_role_counts.get(role_key, 0) + 1
+            ordinal = normal_role_counts[role_key]
+            task = normal_tasks.get(delegation.task_id)
+            raw_problem = delegation.status in {
+                DelegationStatus.FAILED,
+                DelegationStatus.UNCERTAIN,
+            }
+            attention_required = bool(
+                raw_problem
+                and goal.status in {GoalStatus.PAUSED, GoalStatus.BLOCKED}
+            )
+            normal_agent_rows.append(
+                {
+                    "id": delegation.id,
+                    "short_id": delegation.id[-6:],
+                    "ordinal": ordinal,
+                    "display_name": f"{role_label} #{ordinal}",
+                    "name": delegation.role.name,
+                    "role": delegation.role.name,
+                    "status": delegation.status.value,
+                    "raw_status": delegation.status.value,
+                    "task_id": delegation.task_id,
+                    "task": task.title if task is not None else delegation.brief,
+                    "goal": delegation.brief,
+                    "provider": self.runtime.provider_name,
+                    "model": self.runtime.model_name,
+                    "attempt": delegation.attempt,
+                    "progress": None,
+                    "phase": "delegation",
+                    "last_action": (
+                        str(delegation.result_summary or "").strip()
+                        or str(delegation.error or "").strip()
+                        or (
+                            "Working on the announced assignment"
+                            if delegation.status is DelegationStatus.IN_PROGRESS
+                            else "Waiting for its dependency or execution slot"
+                            if delegation.status is DelegationStatus.PENDING
+                            else "Assignment checkpointed"
+                        )
+                    )[:500],
+                    "current_file": "",
+                    "files_inspected": [],
+                    "files_modifying": [],
+                    "start_time": delegation.created_at.isoformat(),
+                    "updated_at": delegation.updated_at.isoformat(),
+                    "finished_at": (
+                        delegation.updated_at.isoformat()
+                        if delegation.status
+                        in {
+                            DelegationStatus.COMPLETED,
+                            DelegationStatus.FAILED,
+                            DelegationStatus.CANCELLED,
+                        }
+                        else None
+                    ),
+                    "elapsed_seconds": max(
+                        0,
+                        int(
+                            (
+                                delegation.updated_at - delegation.created_at
+                            ).total_seconds()
+                        ),
+                    ),
+                    "retries": max(0, delegation.attempt - 1),
+                    "parent_agent": delegation.parent_id,
+                    "parent_node": None,
+                    "child_agents": 0,
+                    "blocked": attention_required,
+                    "attention_required": attention_required,
+                    "recovered": False,
+                    "retrying": False,
+                    "superseded": False,
+                    "resolution_state": (
+                        "needs_attention"
+                        if attention_required
+                        else "active"
+                        if delegation.status
+                        in {DelegationStatus.PENDING, DelegationStatus.IN_PROGRESS}
+                        else "complete"
+                    ),
+                    "problem": (
+                        {
+                            "kind": "worker_failure",
+                            "summary": str(delegation.error or "Worker stopped")[:500],
+                        }
+                        if raw_problem
+                        else None
+                    ),
+                    "action_options": (
+                        ["advanced_tracing"] if raw_problem else []
+                    ),
+                    "blockers": (
+                        [str(delegation.error or "Worker needs attention")[:500]]
+                        if attention_required
+                        else []
+                    ),
+                    "latest_output": {
+                        "summary": str(delegation.result_summary or ""),
+                    },
+                    "decisions": [],
+                    "logs": [],
+                    "memory": [],
+                    "tools": list(delegation.role.tool_policy.get("allowed_tools", ())),
+                    "plan_revision": delegation.plan_revision,
+                    "source": "normal_delegation",
+                }
+            )
         projected_status = goal.status.value
         # A tool approval is a durable user boundary even while the worker's
         # goal remains RUNNING in order to keep the blocked call resumable.
@@ -3780,7 +5210,7 @@ class CoreWebAdapter:
                 "plan_revision": goal.active_plan_revision,
                 "core": {"id": "core", "name": "GA3BAD Core", "status": projected_status},
                 "nodes": [],
-                "agents": [],
+                "agents": normal_agent_rows,
                 "result": {
                     "status": goal.status.value,
                     "summary": staged_summary,
@@ -4052,7 +5482,7 @@ class CoreWebAdapter:
             "plan_revision": run.plan_revision,
             "core": {"id": "core", "name": "GA3BAD Core", "status": projected_status},
             "nodes": node_rows,
-            "agents": agent_rows,
+            "agents": [*normal_agent_rows, *agent_rows],
             "result": {
                 "status": goal.status.value,
                 "summary": str(
@@ -4082,8 +5512,42 @@ class CoreWebAdapter:
         if selected is None:
             raise NotFoundError(f"agent is outside this session: {agent_id}")
         goal = self._goal()
+        ultra_run = self.store.get_active_ultra_run(goal.id)
+        ultra_agent_ids = {
+            item.id
+            for item in self.store.list_agent_runs(ultra_run.id)
+        } if ultra_run is not None else set()
+        if ultra_run is None or agent_id not in ultra_agent_ids:
+            evidence = self.runtime.add_guidance(
+                f"Guidance for worker {selected.get('display_name') or agent_id}: {question}"
+            )
+            payload = {
+                "session_id": self.session_id,
+                "agent_id": agent_id,
+                "question": question,
+                "evidence_id": getattr(evidence, "id", ""),
+                "source": "local_web",
+                "actor": "user",
+            }
+            self.store.append_event(
+                "agent.explanation_requested",
+                goal_id=goal.id,
+                entity_type="delegation",
+                entity_id=agent_id,
+                payload=payload,
+            )
+            self.events.publish(
+                "agent.explanation_requested",
+                f"Guidance recorded for {selected.get('display_name') or agent_id}.",
+                **payload,
+            )
+            return {
+                "requested": True,
+                "agent_id": agent_id,
+                "message_id": getattr(evidence, "id", ""),
+            }
         message = self.store.post_swarm_message(
-            ultra_run_id=self.store.get_active_ultra_run(goal.id).id,
+            ultra_run_id=ultra_run.id,
             sender_agent_id="user@local-web",
             recipient_agent_id=agent_id,
             message_type="request",

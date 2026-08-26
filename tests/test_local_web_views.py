@@ -18,9 +18,9 @@ from agent.events import EventBus, UIEvent
 from agent.models import Evidence, GoalStatus
 from agent.model_catalog import ExecutionClass
 from agent.quality import ChangeSetStatus, ChangeSetV1
-from agent.runtime import AgentRuntime, ProviderUnavailableError
+from agent.runtime import AgentRuntime, ProviderUnavailableError, RuntimeStateError
 from agent.store import StalePlanError, StateStore
-from agent.testing import ScriptedProvider
+from agent.testing import ScriptedProvider, semantic_turn
 from agent.ultra_models import (
     AgentRun,
     AgentRunStatus,
@@ -33,7 +33,12 @@ from agent.ultra_models import (
 )
 from agent.web_views.schemas import PlanPayload, WorkspaceActionRequest
 from agent.web_views.security import SessionSecurity
-from agent.web_views.server import LocalWebServer, _error_code, create_app
+from agent.web_views.server import (
+    LocalWebServer,
+    _error_code,
+    _is_proactor_accept_shutdown,
+    create_app,
+)
 from agent.web_views.service import CoreWebAdapter, _public_task_description
 
 
@@ -135,9 +140,40 @@ class LocalWebViewTestCase(unittest.TestCase):
             "change_note": "User clarified the task.",
         }
 
+    def test_chat_shell_renders_every_detail_workspace_natively(self):
+        response = self.client.get(
+            f"/sessions/{self.runtime.session_id}/chat"
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        for marker in (
+            'id="projectTree"',
+            'id="projectCount"',
+            'id="nativeWorkspace"',
+            '/assets/chat-workspaces.js',
+            'id="themeButton"',
+        ):
+            self.assertIn(marker, response.text)
+        self.assertNotIn("<iframe", response.text)
+        self.assertEqual(response.headers["x-frame-options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", response.headers["content-security-policy"])
+
+    def test_sessions_index_keeps_chat_titles_under_the_project_folder(self):
+        response = self.client.get("/api/sessions")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        current = next(project for project in body["projects"] if project["active"])
+        self.assertEqual(current["name"], self.workspace.name)
+        self.assertEqual(current["path"], str(self.workspace.resolve()))
+        self.assertEqual(current["chat_count"], 1)
+        self.assertEqual(current["chats"][0]["title"], self.goal.objective)
+        self.assertTrue(current["chats"][0]["active"])
+        self.assertNotEqual(current["chats"][0]["title"], current["name"])
+
 
 class PlanStudioIntegrationTests(LocalWebViewTestCase):
-    def test_output_page_exposes_message_copy_sections_and_safe_assets(self):
+    def test_output_is_embedded_in_chat_and_legacy_page_redirects(self):
         image = self.workspace / "output" / "browser" / "result.png"
         image.parent.mkdir(parents=True)
         image.write_bytes(b"png-bytes")
@@ -152,17 +188,33 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
             }],
         })
 
-        shell = self.client.get(f"/sessions/{self.runtime.session_id}/output")
+        legacy = self.client.get(
+            f"/sessions/{self.runtime.session_id}/output",
+            follow_redirects=False,
+        )
+        shell = self.client.get(f"/sessions/{self.runtime.session_id}/chat")
         payload = self.client.get(f"/api/sessions/{self.runtime.session_id}/output").json()
         asset = self.client.get(payload["assets"][0]["url"])
 
+        self.assertEqual(legacy.status_code, 303)
+        self.assertTrue(legacy.headers["location"].endswith("/chat"))
         self.assertEqual(shell.status_code, 200)
-        self.assertIn("Output · GA3BAD", shell.text)
+        self.assertIn('id="outputsPanel"', shell.text)
+        self.assertNotIn("Output · GA3BAD", shell.text)
         self.assertEqual(payload["output_id"], published["output_id"])
         self.assertEqual(payload["message"], "The project is ready.")
         self.assertEqual(payload["copy_sections"][0]["text"], "Reusable text")
         self.assertEqual(asset.status_code, 200)
         self.assertEqual(asset.content, b"png-bytes")
+
+        self.store.mutate_workflow_session(
+            self.runtime.session_id,
+            lambda _current: {"run_state": "executing"},
+        )
+        refreshed = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/output"
+        ).json()
+        self.assertEqual(refreshed["status"], "ready")
 
     def test_completed_output_repairs_a_stale_pre_evaluation_draft(self):
         published = self.runtime._publish_output_tool({
@@ -313,6 +365,70 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
             self.plan.revision,
         )
 
+    def test_terminal_goal_suppresses_every_stale_interactive_boundary(self):
+        self.runtime.approve_plan(self.plan.revision)
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.REVISING,
+            reason="prepare a late repair proposal",
+        )
+        repair = self.store.create_plan(
+            self.goal.id,
+            "A late repair proposal that was never accepted.",
+            [task_value("R001", "Inspect the late repair")],
+            **basis("R001"),
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.AWAITING_PLAN_APPROVAL,
+            reason="late repair plan ready",
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.RUNNING,
+            reason="the accepted revision remained authoritative",
+        )
+        self.store.update_goal_metadata(
+            self.goal.id,
+            pending_tool_approval={
+                "tool": "run_command",
+                "arguments": {"command": "python -m pytest"},
+                "risk": "high",
+                "action_fingerprint": "stale-terminal-approval",
+            },
+            provider_recovery={
+                "state": "paused",
+                "stage": "verification",
+                "last_error": "stale terminal recovery",
+            },
+        )
+        self.store.transition_goal(self.goal.id, GoalStatus.VERIFYING)
+        self.store.transition_goal(self.goal.id, GoalStatus.REVIEWING)
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.COMPLETED,
+            reason="the accepted work passed review",
+        )
+
+        context = self.adapter.workspace_context()
+        plan = self.adapter.plan_snapshot()
+        thread = self.adapter.thread_snapshot(limit=500)
+        projected_plan = next(item for item in thread["items"] if item["type"] == "plan")
+
+        self.assertEqual(context["goal"]["status"], "completed")
+        self.assertEqual(context["attention"]["state"], "complete")
+        self.assertIsNone(context["required_view"])
+        self.assertIsNone(context["required_action"])
+        self.assertIsNone(context["pending_question"])
+        self.assertIsNone(context["tool_approval"])
+        self.assertIsNone(context["provider_recovery"])
+        self.assertEqual(context["navigation"]["plan"]["badge"], 0)
+        self.assertEqual(plan["revision"], repair.revision)
+        self.assertEqual(plan["status"], "pending_approval")
+        self.assertFalse(plan["capabilities"]["can_edit"])
+        self.assertFalse(plan["capabilities"]["can_approve"])
+        self.assertFalse(projected_plan["payload"]["actionable"])
+
     def test_real_local_build_surface_starts_goal_without_a_second_router_call(self):
         self.store.transition_goal(
             self.goal.id,
@@ -417,6 +533,51 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertTrue(context["provider_recovery"]["automatic_fallback"])
         self.assertEqual(context["provider_recovery"]["model"], "coder")
 
+    def test_automatic_recovery_projects_live_status_without_retry_action(self):
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.PAUSED,
+            reason="saved provider checkpoint",
+        )
+        self.store.update_goal_metadata(
+            self.goal.id,
+            waiting_question="",
+            auto_retryable=True,
+            retry_not_before=9_999_999_999,
+            provider_recovery={
+                "state": "recovering",
+                "stage": "master_plan",
+                "attempts": 2,
+                "model": "coder-next",
+                "recovery_disposition": "model_failover",
+                "retry_not_before": 9_999_999_999,
+                "auto_resumable": True,
+                "last_error": "typed contract repair exhausted",
+            },
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.RECOVERING,
+            reason="automatic recovery owns the checkpoint",
+        )
+
+        context = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/workspace"
+        ).json()
+        thread = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/thread?after_sequence=0"
+        ).json()
+        workflow_status = next(
+            item for item in thread["items"] if item["type"] == "workflow_status"
+        )
+
+        self.assertEqual(context["attention"]["state"], "working")
+        self.assertEqual(context["attention"]["eyebrow"], "Recovering")
+        self.assertIsNone(context["required_action"])
+        self.assertTrue(context["provider_recovery"]["auto_resumable"])
+        self.assertEqual(workflow_status["payload"]["phase"], "recovering")
+        self.assertIn("attempt 2", workflow_status["payload"]["reason"])
+
     def test_project_settings_exposes_the_saved_profile_for_reopening(self):
         settings = self.client.get(
             f"/api/sessions/{self.runtime.session_id}/project-settings"
@@ -504,7 +665,9 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual(body["session_id"], self.runtime.session_id)
-        self.assertEqual(body["projects"][0]["id"], self.runtime.session_id)
+        self.assertEqual(body["projects"][0]["id"], str(self.workspace.resolve()))
+        self.assertTrue(body["projects"][0]["active"])
+        self.assertIn("running", body["projects"][0])
         self.assertTrue(any(item["id"] == self.goal.id for item in body["tasks"]))
 
     def test_goal_without_first_plan_is_a_visible_saved_request_not_a_404(self):
@@ -585,6 +748,44 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
             "Create a Three.js calculator and run it",
         )
         self.assertFalse(plan["capabilities"]["can_submit_request"])
+
+    def test_new_semantic_turn_supersedes_the_previous_terminal_goal_in_execution_mode(self):
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.CANCELLED,
+            reason="the previous task ended",
+        )
+        session = self.store.get_workflow_session(self.runtime.session_id)
+        state = dict(session["state"])
+        state["pending_semantic_turn"] = {
+            "turn_id": "turn-new-chat",
+            "original_input": "Reply with exactly UI_FLOW_OK",
+            "request_fingerprint": "new-chat-fingerprint",
+            "status": "routing",
+            "stage": "goal_intake",
+            "interaction_mode": "normal",
+            "model_capability_envelope": self.runtime.model_capability_envelope().to_dict(),
+        }
+        self.store.save_workflow_session(
+            self.runtime.session_id,
+            goal_id=None,
+            session_mode=str(session["session_mode"]),
+            plan_state=str(session["plan_state"]),
+            run_state="executing",
+            ultra_profile=str(session["ultra_profile"]),
+            sleep_state=str(session["sleep_state"]),
+            state=state,
+        )
+
+        context = self.adapter.workspace_context()
+        thread = self.adapter.thread_snapshot(limit=500)
+
+        self.assertEqual(context["goal"]["id"], "turn-new-chat")
+        self.assertTrue(context["goal"]["provisional"])
+        self.assertEqual(context["goal"]["status"], "discovering")
+        self.assertNotEqual(context["attention"]["state"], "stopped")
+        self.assertFalse(any(item["type"] == "completion" for item in thread["items"]))
+        self.assertFalse(any(item["payload"].get("actionable") for item in thread["items"] if item["type"] == "plan"))
 
     def test_thread_coalesces_preplan_recovery_and_hides_internal_contract_name(self):
         self.store.transition_goal(
@@ -692,6 +893,43 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(context["runtime"]["liveness"], "waiting")
         self.assertIn("preview_html", context["runtime"]["reason"])
 
+    def test_pending_tool_approval_supersedes_stale_recovery_in_chat(self):
+        self.runtime.approve_plan(1)
+        fingerprint = "approval-after-recovery-" + ("r" * 40)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            auto_retryable=False,
+            waiting_on="approval",
+            provider_recovery={
+                "state": "retrying",
+                "stage": "module_waves",
+                "attempts": 1,
+                "model": "cloud-coder",
+            },
+            pending_tool_approval={
+                "tool": "preview_html",
+                "arguments": {"path": "index.html"},
+                "risk": "high",
+                "action_fingerprint": fingerprint,
+            },
+        )
+
+        context = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/workspace"
+        ).json()
+        thread = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/thread?after_sequence=0"
+        ).json()
+        workflow_status = next(
+            item for item in thread["items"] if item["type"] == "workflow_status"
+        )
+
+        self.assertEqual(context["required_action"]["kind"], "allow_tool")
+        self.assertEqual(context["attention"]["eyebrow"], "Approval required")
+        self.assertNotIn("recovery", {item["type"] for item in thread["items"]})
+        self.assertEqual(workflow_status["payload"]["phase"], "waiting_for_approval")
+        self.assertIn("preview_html", workflow_status["payload"]["reason"])
+
     def test_retired_web_full_auto_action_is_rejected_and_does_not_resume_pending_tool(self):
         fingerprint = "pending-" + ("b" * 64)
         self.store.update_goal_metadata(
@@ -742,6 +980,32 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(_error_code("Too many requests", 429), "rate_limited")
         self.assertEqual(_error_code("Network connection timed out", 500), "runtime_unreachable")
 
+    def test_proactor_shutdown_filter_is_narrow(self):
+        self.assertTrue(
+            _is_proactor_accept_shutdown(
+                {
+                    "exception": AssertionError(),
+                    "message": (
+                        "Exception in callback "
+                        "BaseProactorEventLoop._start_serving.<locals>.loop()"
+                    ),
+                }
+            )
+        )
+        self.assertFalse(
+            _is_proactor_accept_shutdown(
+                {"exception": AssertionError(), "message": "unrelated callback"}
+            )
+        )
+        self.assertFalse(
+            _is_proactor_accept_shutdown(
+                {
+                    "exception": RuntimeError("boom"),
+                    "message": "BaseProactorEventLoop._start_serving callback",
+                }
+            )
+        )
+
     def test_model_catalog_is_on_demand_and_secret_free(self):
         descriptor = mock.Mock()
         descriptor.id = "ollama:coder@http://localhost:11434"
@@ -770,6 +1034,82 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertTrue(body["safe_checkpoint"])
         self.assertNotIn("api_key", response.text.casefold())
 
+    def test_blocked_workflow_with_saved_guidance_offers_replan(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            ultra_run_id="ultra-guided",
+        )
+        self.store.add_evidence(
+            goal_id=self.goal.id,
+            plan_revision=1,
+            kind="guidance",
+            summary="Use the existing root entry point.",
+            created_by="user",
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.BLOCKED,
+            reason="the accepted plan targeted the wrong files",
+        )
+
+        context = self.adapter.workspace_context()
+
+        self.assertEqual(context["required_action"]["kind"], "retry")
+        self.assertIn(
+            {"kind": "replan", "label": "Replan with guidance"},
+            context["required_action"]["alternatives"],
+        )
+
+    def test_replan_action_uses_the_latest_saved_guidance(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(self.goal.id, ultra_run_id="ultra-guided")
+        self.store.add_evidence(
+            goal_id=self.goal.id,
+            plan_revision=1,
+            kind="guidance",
+            summary="Keep root index.html and the existing JavaScript modules.",
+            created_by="user",
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.BLOCKED,
+            reason="the accepted plan targeted the wrong files",
+        )
+
+        with mock.patch.object(self.runtime, "replan_ultra") as replan:
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/actions",
+                headers=self.csrf_headers(),
+                json={"action": "replan", "source": "web"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("revised master plan", response.json()["message"])
+        replan.assert_called_once_with(
+            "User guidance history (oldest to newest):\n- "
+            "Keep root index.html and the existing JavaScript modules.",
+            allow_scope_expansion=True,
+        )
+
+    def test_pending_recursive_plan_offers_guided_replan_after_guidance(self):
+        self.store.update_goal_metadata(self.goal.id, ultra_run_id="ultra-guided")
+        self.store.add_evidence(
+            goal_id=self.goal.id,
+            plan_revision=1,
+            kind="guidance",
+            summary="Split the plan into one bounded module per file.",
+            created_by="user",
+        )
+
+        context = self.adapter.workspace_context()
+
+        self.assertEqual(context["required_action"]["kind"], "approve_plan")
+        self.assertIn(
+            {"kind": "replan", "label": "Replan with guidance"},
+            context["required_action"]["alternatives"],
+        )
+
     def test_switch_model_action_uses_runtime_checkpoint_authority(self):
         descriptor = mock.Mock()
         descriptor.id = "ollama:coder@http://localhost:11434"
@@ -797,6 +1137,161 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["message"], "Model changed to ollama/coder.")
         replace_provider.assert_called_once_with(provider, descriptor)
+
+    def test_switch_model_from_exhausted_recovery_resumes_the_saved_stage(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            auto_retryable=False,
+            waiting_on="recovery",
+            recovery_kind="quality",
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.RECOVERING,
+            reason="bounded quality recovery exhausted",
+        )
+        descriptor = mock.Mock()
+        descriptor.id = "ollama:alternate@http://localhost:11434"
+        descriptor.provider = "ollama"
+        descriptor.model = "alternate"
+        provider = ScriptedProvider([])
+        descriptor.create_provider.return_value = provider
+        catalog = mock.Mock()
+        catalog.by_id.return_value = descriptor
+
+        with (
+            mock.patch("agent.web_views.service.ModelCatalog", return_value=catalog),
+            mock.patch.object(self.runtime, "replace_provider") as replace_provider,
+            mock.patch.object(self.runtime, "resume") as resume,
+        ):
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/actions",
+                headers=self.csrf_headers(),
+                json={
+                    "action": "switch_model",
+                    "target_id": descriptor.id,
+                    "value": descriptor.id,
+                    "expected_sequence": self.store.latest_event_sequence(),
+                    "source": "web",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("Workflow resumed from the saved stage", response.json()["message"])
+        replace_provider.assert_called_once_with(provider, descriptor)
+        resume.assert_called_once_with()
+
+    def test_switch_model_resumes_provider_blocked_semantic_intake(self):
+        self.runtime._save_pending_semantic_turn(
+            {
+                "status": "awaiting_provider",
+                "stage": "route",
+                "original_input": "Build the requested interface",
+            }
+        )
+        descriptor = mock.Mock()
+        descriptor.id = "ollama:alternate@http://localhost:11434"
+        descriptor.provider = "ollama"
+        descriptor.model = "alternate"
+        provider = ScriptedProvider([])
+        descriptor.create_provider.return_value = provider
+        catalog = mock.Mock()
+        catalog.by_id.return_value = descriptor
+
+        with (
+            mock.patch("agent.web_views.service.ModelCatalog", return_value=catalog),
+            mock.patch.object(self.runtime, "active_goal", return_value=None),
+            mock.patch.object(self.runtime, "replace_provider") as replace_provider,
+            mock.patch.object(self.runtime, "resume") as resume,
+        ):
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/actions",
+                headers=self.csrf_headers(),
+                json={
+                    "action": "switch_model",
+                    "target_id": descriptor.id,
+                    "value": descriptor.id,
+                    "expected_sequence": self.store.latest_event_sequence(),
+                    "source": "web",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("Workflow resumed from the saved stage", response.json()["message"])
+        replace_provider.assert_called_once_with(provider, descriptor)
+        resume.assert_called_once_with()
+
+    def test_switch_model_resumes_a_blocked_recursive_checkpoint(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            auto_retryable=True,
+            waiting_on="recovery",
+            waiting_question="",
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.BLOCKED,
+            reason="typed mini-plan repairs exhausted",
+        )
+        descriptor = mock.Mock()
+        descriptor.id = "ollama:alternate@http://localhost:11434"
+        descriptor.provider = "ollama"
+        descriptor.model = "alternate"
+        provider = ScriptedProvider([])
+        descriptor.create_provider.return_value = provider
+        catalog = mock.Mock()
+        catalog.by_id.return_value = descriptor
+
+        with (
+            mock.patch("agent.web_views.service.ModelCatalog", return_value=catalog),
+            mock.patch.object(self.runtime, "replace_provider") as replace_provider,
+            mock.patch.object(self.runtime, "resume") as resume,
+        ):
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/actions",
+                headers=self.csrf_headers(),
+                json={
+                    "action": "switch_model",
+                    "target_id": descriptor.id,
+                    "value": descriptor.id,
+                    "expected_sequence": self.store.latest_event_sequence(),
+                    "source": "web",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("Workflow resumed from the saved stage", response.json()["message"])
+        replace_provider.assert_called_once_with(provider, descriptor)
+        resume.assert_called_once_with()
+
+    def test_access_setup_action_applies_an_explicit_runtime_policy(self):
+        full = self.client.post(
+            f"/api/sessions/{self.runtime.session_id}/actions",
+            headers=self.csrf_headers(),
+            json={
+                "action": "reconfigure_access",
+                "value": "full",
+                "source": "web",
+            },
+        )
+        self.assertEqual(full.status_code, 200, full.text)
+        self.assertEqual(self.runtime.access_level, "full")
+        self.assertIn("Full access selected", full.json()["message"])
+
+        normal = self.client.post(
+            f"/api/sessions/{self.runtime.session_id}/actions",
+            headers=self.csrf_headers(),
+            json={
+                "action": "reconfigure_access",
+                "value": "normal",
+                "source": "web",
+            },
+        )
+        self.assertEqual(normal.status_code, 200, normal.text)
+        self.assertEqual(self.runtime.access_level, "normal")
+        self.assertIn("Normal access selected", normal.json()["message"])
 
     def test_continue_local_model_selects_the_strongest_local_candidate(self):
         weak = mock.Mock()
@@ -1206,6 +1701,273 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(response.status_code, 303)
         self.assertTrue(response.headers["location"].endswith("/live"))
 
+    def test_chat_route_serves_the_operational_codex_shell(self):
+        shortcut = self.client.get("/chat", follow_redirects=False)
+        self.assertEqual(shortcut.status_code, 307)
+        self.assertTrue(shortcut.headers["location"].endswith(
+            f"/sessions/{self.runtime.session_id}/chat"
+        ))
+
+        response = self.client.get(f"/sessions/{self.runtime.session_id}/chat")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn('id="composerInput"', response.text)
+        self.assertIn('id="outputsPanel"', response.text)
+        self.assertIn('id="todoPopover"', response.text)
+        self.assertIn('id="architectureDock"', response.text)
+        self.assertIn('id="architectureStages"', response.text)
+        self.assertNotIn("api.dicebear.com", response.text)
+        self.assertIn('/assets/chat.js', response.text)
+
+    def test_chat_handshake_preserves_a_direct_project_section(self):
+        browser = TestClient(self.app, base_url="http://127.0.0.1:43210")
+        try:
+            response = browser.get(
+                f"/sessions/{self.runtime.session_id}/chat"
+                f"?token={self.security.token}&fresh=1&new=1&view=context",
+                follow_redirects=False,
+            )
+        finally:
+            browser.close()
+
+        self.assertEqual(response.status_code, 303, response.text)
+        self.assertEqual(
+            response.headers["location"],
+            f"/sessions/{self.runtime.session_id}/chat?fresh=1&new=1&view=context",
+        )
+
+    def test_empty_session_never_projects_an_older_sessions_steps_or_workers(self):
+        self.store.append_event(
+            "tool.executed",
+            goal_id=self.goal.id,
+            entity_type="tool",
+            entity_id="old-read",
+            payload={"tool": "read_file", "summary": "Old session tool step"},
+        )
+        empty_runtime = AgentRuntime(
+            ScriptedProvider([]),
+            self.store,
+            self.workspace,
+            events=EventBus(),
+            config=replace(RuntimeConfig(), repository_index_warmup_files=0),
+            session_id="brand-new-empty-session",
+        )
+        security = SessionSecurity(empty_runtime.session_id)
+        client = TestClient(
+            create_app(CoreWebAdapter(empty_runtime), security),
+            base_url="http://127.0.0.1:43211",
+        )
+        try:
+            shell = client.get(
+                f"/sessions/{empty_runtime.session_id}/chat?token={security.token}"
+            )
+            thread = client.get(
+                f"/api/sessions/{empty_runtime.session_id}/thread?after_sequence=0"
+            ).json()
+            workspace = client.get(
+                f"/api/sessions/{empty_runtime.session_id}/workspace"
+            ).json()
+
+            self.assertEqual(shell.status_code, 200)
+            self.assertIn('id="agentDock" class="agent-dock" type="button" aria-controls="architectureDock" hidden', shell.text)
+            self.assertIn('id="architectureWrap" class="architecture-wrap" hidden', shell.text)
+            self.assertNotIn("Old session tool step", str(thread))
+            self.assertNotIn("tool_run", {item["type"] for item in thread["items"]})
+            self.assertNotIn("plan", {item["type"] for item in thread["items"]})
+            self.assertIsNone(workspace["goal"])
+            self.assertEqual(workspace["todo"]["items"], [])
+        finally:
+            client.close()
+            empty_runtime.close()
+
+    def test_first_chat_turn_recreates_a_missing_workflow_session(self):
+        prompt = "hello from the unified workspace"
+        recovery_runtime = AgentRuntime(
+            ScriptedProvider([
+                semantic_turn(
+                    "chat",
+                    original=prompt,
+                    response="The unified workspace is ready.",
+                )
+            ]),
+            self.store,
+            self.workspace,
+            events=EventBus(),
+            config=replace(RuntimeConfig(), repository_index_warmup_files=0),
+            session_id="first-chat-recovery",
+        )
+        security = SessionSecurity(recovery_runtime.session_id)
+        client = TestClient(
+            create_app(CoreWebAdapter(recovery_runtime), security),
+            base_url="http://127.0.0.1:43212",
+        )
+        try:
+            authenticated = client.get(
+                f"/sessions/{recovery_runtime.session_id}/chat?token={security.token}"
+            )
+            self.assertEqual(authenticated.status_code, 200)
+            with self.store.transaction() as connection:
+                connection.execute(
+                    "DELETE FROM workflow_sessions WHERE id=?",
+                    (recovery_runtime.session_id,),
+                )
+
+            response = client.post(
+                f"/api/sessions/{recovery_runtime.session_id}/chat",
+                headers={"X-GA3BAD-CSRF": client.cookies.get("ga3bad_csrf")},
+                json={"text": prompt, "attachments": []},
+            )
+            thread = client.get(
+                f"/api/sessions/{recovery_runtime.session_id}/thread?after_sequence=0"
+            ).json()
+
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["kind"], "chat")
+            self.assertEqual(response.json()["message"], "The unified workspace is ready.")
+            messages = [
+                item["payload"]
+                for item in thread["items"]
+                if item["type"] in {"user_message", "assistant_message"}
+            ]
+            self.assertEqual(
+                [(item["role"], item["content"]) for item in messages],
+                [
+                    ("user", prompt),
+                    ("assistant", "The unified workspace is ready."),
+                ],
+            )
+            self.assertEqual(
+                self.store.get_workflow_session(recovery_runtime.session_id)["id"],
+                recovery_runtime.session_id,
+            )
+        finally:
+            client.close()
+            recovery_runtime.close()
+
+    def test_chat_composer_adds_guidance_to_an_active_goal(self):
+        with mock.patch.object(
+            self.runtime,
+            "add_guidance",
+            return_value=mock.Mock(id="guidance-1"),
+        ) as add_guidance:
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/chat",
+                headers=self.csrf_headers(),
+                json={"text": "Keep keyboard navigation in scope."},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["kind"], "guidance")
+        add_guidance.assert_called_once_with("Keep keyboard navigation in scope.")
+        timeline = self.store.list_timeline_entries(self.runtime.session_id)
+        self.assertEqual(timeline[-1]["message"]["role"], "user")
+        self.assertEqual(
+            timeline[-1]["message"]["content"],
+            "Keep keyboard navigation in scope.",
+        )
+
+    def test_chat_composer_rejects_an_empty_message(self):
+        response = self.client.post(
+            f"/api/sessions/{self.runtime.session_id}/chat",
+            headers=self.csrf_headers(),
+            json={"text": "   "},
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_chat_composer_returns_a_conflict_for_a_saved_semantic_turn(self):
+        with mock.patch.object(
+            self.runtime,
+            "route_input",
+            side_effect=RuntimeStateError(
+                "Another request is already saved in semantic routing."
+            ),
+        ), mock.patch.object(self.runtime, "active_goal", return_value=None):
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/chat",
+                headers=self.csrf_headers(),
+                json={"text": "Do not replace the saved request."},
+            )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["code"], "stale_state")
+        self.assertTrue(response.json()["saved_stage"])
+
+    def test_chat_images_are_rejected_when_the_selected_model_probe_fails(self):
+        capability = {
+            "supported": False,
+            "provider": "cloud",
+            "model": "text-only",
+            "model_fingerprint": "cloud:text-only",
+            "reason": "selected model does not advertise vision support",
+            "fallback_used": False,
+        }
+        with mock.patch.object(
+            self.runtime,
+            "selected_model_vision_capability",
+            return_value=capability,
+        ):
+            probe = self.client.get(
+                f"/api/sessions/{self.runtime.session_id}/vision-capability"
+            )
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/chat",
+                headers=self.csrf_headers(),
+                json={
+                    "text": "Inspect this image",
+                    "attachments": [{
+                        "filename": "reference.png",
+                        "mime_type": "image/png",
+                        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    }],
+                },
+            )
+        self.assertEqual(probe.status_code, 200)
+        self.assertFalse(probe.json()["supported"])
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("vision", response.json()["error"].casefold())
+        self.assertEqual(self.store.list_chat_attachments(self.runtime.session_id), ())
+
+    def test_chat_images_are_persisted_only_after_the_exact_model_probe(self):
+        capability = {
+            "supported": True,
+            "provider": "cloud",
+            "model": "vision-model",
+            "model_fingerprint": "cloud:vision-model",
+            "reason": "",
+            "fallback_used": False,
+        }
+        with mock.patch.object(
+            self.runtime,
+            "selected_model_vision_capability",
+            return_value=capability,
+        ), mock.patch.object(
+            self.runtime,
+            "add_guidance",
+            return_value=mock.Mock(id="evidence-image"),
+        ) as add_guidance:
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/chat",
+                headers=self.csrf_headers(),
+                json={
+                    "text": "Inspect the attached reference",
+                    "attachments": [{
+                        "filename": "reference.png",
+                        "mime_type": "image/png",
+                        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    }],
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        add_guidance.assert_called_once()
+        routed_text = add_guidance.call_args.args[0]
+        self.assertIn("inspect_images", routed_text)
+        attachments = self.store.list_chat_attachments(
+            self.runtime.session_id,
+            status="consumed",
+        )
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0]["model_fingerprint"], "cloud:vision-model")
+        self.assertTrue((self.workspace / attachments[0]["storage_path"]).is_file())
+
     def test_plan_snapshot_exposes_model_aware_diagnostics_only_as_data(self):
         self.store.update_goal_metadata(
             self.goal.id,
@@ -1323,8 +2085,8 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(initial["attention"]["action"]["label"], "Open plan")
         self.assertEqual(initial["current_plan"]["revision"], 1)
         self.assertEqual(initial["current_plan"]["summary"], self.plan.summary)
-        self.assertEqual(initial["todo"]["total"], 1)
-        self.assertEqual(initial["todo"]["items"][0]["title"], self.plan.tasks[0].title)
+        self.assertEqual(initial["todo"]["total"], 0)
+        self.assertEqual(initial["todo"]["items"], [])
         self.runtime.approve_plan(1)
         self.runtime._update_execution_lease(stage="working", state="active")
         running = self.client.get(
@@ -1335,11 +2097,102 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertIn("activity_sequence", running["runtime"])
         self.assertIn("liveness", running["runtime"])
         self.assertIn("timeline_preview", running["runtime"])
+        self.assertEqual(running["todo"]["total"], 1)
+        self.assertEqual(
+            running["todo"]["items"][0]["title"],
+            self.plan.tasks[0].title,
+        )
+
+    def test_workspace_pause_is_durable_and_resumes_from_saved_control_state(self):
+        self.runtime.approve_plan(1)
+        self.runtime._update_execution_lease(stage="working", state="active")
+
+        initial = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/workspace"
+        ).json()
+        self.assertEqual(initial["runtime"]["control"]["state"], "pausable")
+        self.assertTrue(initial["runtime"]["control"]["can_pause"])
+
+        response = self.client.post(
+            f"/api/sessions/{self.runtime.session_id}/actions",
+            headers=self.csrf_headers(),
+            json={"action": "pause", "source": "web"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("next saved checkpoint", response.json()["message"])
+        requested = self.store.get_goal(self.goal.id)
+        self.assertTrue(requested.metadata["pause_requested"])
+        self.assertEqual(requested.status, GoalStatus.RUNNING)
+
+        self.runtime._update_execution_lease(stage="working", state="boundary")
+        paused = self.runtime.complete_requested_pause()
+        self.assertEqual(paused.status, GoalStatus.PAUSED)
+        saved = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/workspace"
+        ).json()
+        self.assertEqual(saved["runtime"]["control"]["state"], "paused")
+        self.assertTrue(saved["runtime"]["control"]["can_resume"])
+        self.assertEqual(saved["runtime"]["control"]["checkpoint"], "saved")
+
+    def test_plain_continue_message_resumes_the_same_saved_checkpoint(self):
+        self.runtime.approve_plan(1)
+        self.runtime._update_execution_lease(stage="working", state="boundary")
+        self.runtime.pause("paused for the continue-message test")
+        before = self.store.get_goal(self.goal.id)
+
+        response = self.client.post(
+            f"/api/sessions/{self.runtime.session_id}/chat",
+            headers=self.csrf_headers(),
+            json={"text": "continue", "attachments": []},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["kind"], "resume")
+        self.assertIn("without restarting", response.json()["message"])
+        resumed = self.store.get_goal(self.goal.id)
+        self.assertEqual(resumed.id, before.id)
+        self.assertEqual(resumed.active_plan_revision, before.active_plan_revision)
+        self.assertEqual(resumed.status, GoalStatus.RUNNING)
+        evidence = self.store.list_evidence(self.goal.id)
+        self.assertTrue(
+            any(item.kind == "guidance" and item.summary == "continue" for item in evidence)
+        )
+
+    def test_workspace_waits_for_running_command_before_accepting_pause(self):
+        self.runtime.approve_plan(1)
+        action_id = self.store.begin_action(
+            self.goal.id,
+            "run_command",
+            {"command": "python -m pytest tests/test_example.py"},
+            task_id=self.plan.tasks[0].id,
+        )
+        try:
+            context = self.client.get(
+                f"/api/sessions/{self.runtime.session_id}/workspace"
+            ).json()
+            control = context["runtime"]["control"]
+            self.assertEqual(control["state"], "waiting_for_command")
+            self.assertEqual(control["blocking_operation"], "run_command")
+            self.assertFalse(control["can_pause"])
+
+            response = self.client.post(
+                f"/api/sessions/{self.runtime.session_id}/actions",
+                headers=self.csrf_headers(),
+                json={"action": "pause", "source": "web"},
+            )
+            self.assertEqual(response.status_code, 422)
+            self.assertIn("must finish", response.json()["error"])
+            self.assertFalse(
+                bool(self.store.get_goal(self.goal.id).metadata.get("pause_requested"))
+            )
+        finally:
+            self.store.complete_action(action_id, "command completed")
 
     def test_boundary_lease_projects_paused_consistently_across_web_views(self):
         self.runtime.approve_plan(1)
         self.store.update_goal_metadata(
             self.goal.id,
+            auto_retryable=False,
             waiting_on="verification",
             waiting_question="Inspect the saved verification boundary.",
             resume_action="inspect_verification",
@@ -1371,6 +2224,69 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertEqual(workflow_status["payload"]["status"], "paused")
         self.assertEqual(workflow_status["payload"]["liveness"], "paused")
 
+    def test_unscheduled_auto_retry_flag_does_not_hide_the_retry_action(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            auto_retryable=True,
+            retry_not_before=None,
+            waiting_on="recovery",
+            waiting_question="",
+            retry_reason=(
+                "The recursive harness stopped at a saved checkpoint. "
+                "Retry resumes unfinished branches."
+            ),
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.BLOCKED,
+            reason="typed mini-plan repairs exhausted",
+        )
+        self.runtime._update_execution_lease(
+            stage="ultra-boundary",
+            state="boundary",
+        )
+
+        workspace = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/workspace"
+        ).json()
+
+        self.assertEqual(workspace["attention"]["state"], "blocked")
+        self.assertEqual(workspace["required_action"]["kind"], "retry")
+        self.assertEqual(workspace["required_action"]["label"], "Retry saved stage")
+
+    def test_stale_retrying_projection_does_not_hide_recovering_controls(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            auto_retryable=True,
+            retry_not_before=time.time() - 300,
+            waiting_on="recovery",
+            waiting_question="",
+            retry_reason="The saved repair-plan retry is no longer owned by a worker.",
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.RECOVERING,
+            reason="repair-plan retry stopped",
+        )
+        stale = replace(
+            self.runtime.workflow_runtime_snapshot(),
+            phase="retrying",
+            liveness="paused",
+            heartbeat_age=600.0,
+        )
+
+        with mock.patch.object(
+            self.runtime,
+            "workflow_runtime_snapshot",
+            return_value=stale,
+        ):
+            workspace = self.adapter.workspace_context()
+
+        self.assertEqual(workspace["attention"]["state"], "blocked")
+        self.assertEqual(workspace["required_action"]["kind"], "retry")
+
     def test_exhausted_identical_retry_is_removed_from_web_recovery_actions(self):
         self.runtime.approve_plan(1)
         self.store.update_goal_metadata(
@@ -1383,6 +2299,16 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
                 "attempts": 1,
                 "exhausted": True,
             },
+            provider_recovery={
+                "state": "retrying",
+                "auto_resumable": False,
+                "stage": "verification",
+            },
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.RECOVERING,
+            reason="bounded verification recovery exhausted",
         )
         self.runtime._update_execution_lease(
             stage="ultra-boundary",
@@ -1402,6 +2328,65 @@ class PlanStudioIntegrationTests(LocalWebViewTestCase):
         self.assertNotIn("retry", alternatives)
         self.assertIn("inspect", alternatives)
         self.assertIn("stop", alternatives)
+        self.assertEqual(workspace["runtime"]["phase"], "paused")
+        self.assertEqual(workspace["runtime"]["liveness"], "paused")
+        self.assertEqual(workspace["attention"]["state"], "blocked")
+        self.assertFalse(workspace["provider_recovery"]["auto_resumable"])
+        self.assertEqual(workspace["provider_recovery"]["state"], "paused")
+        thread = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/thread?after_sequence=0"
+        ).json()
+        workflow_status = next(
+            item for item in thread["items"] if item["type"] == "workflow_status"
+        )
+        self.assertEqual(workflow_status["payload"]["phase"], "paused")
+        self.assertEqual(workflow_status["payload"]["liveness"], "paused")
+
+    def test_exhausted_quality_recovery_requires_a_new_model_not_same_retry(self):
+        self.runtime.approve_plan(1)
+        self.store.update_goal_metadata(
+            self.goal.id,
+            auto_retryable=False,
+            waiting_on="recovery",
+            retry_reason="The bounded quality strategy remained below target.",
+            recovery_kind="quality",
+            recovery_strategy="await_cloud_or_harness_state_change",
+            in_scope_quality_revision_attempts=2,
+            provider_recovery={
+                "state": "retrying",
+                "auto_resumable": False,
+                "cloud_pool_exhausted": True,
+            },
+            workflow_stage_checkpoint={
+                "auto_resumable": False,
+                "recovery_disposition": "await_cloud_or_harness_state_change",
+            },
+        )
+        self.store.transition_goal(
+            self.goal.id,
+            GoalStatus.RECOVERING,
+            reason="bounded quality recovery exhausted",
+        )
+        self.runtime._update_execution_lease(
+            stage="ultra-boundary",
+            state="boundary",
+        )
+
+        workspace = self.client.get(
+            f"/api/sessions/{self.runtime.session_id}/workspace"
+        ).json()
+        required = workspace["required_action"]
+
+        self.assertEqual(required["kind"], "switch_model")
+        self.assertEqual(required["label"], "Change model and continue")
+        self.assertEqual(required["retry_attempts"], 2)
+        self.assertTrue(required["retry_exhausted"])
+        self.assertNotIn(
+            "retry",
+            {item["kind"] for item in required["alternatives"]},
+        )
+        self.assertEqual(workspace["provider_recovery"]["state"], "paused")
+        self.assertFalse(workspace["provider_recovery"]["auto_resumable"])
 
     def test_unified_history_execution_aliases_and_required_action(self):
         context = self.client.get(

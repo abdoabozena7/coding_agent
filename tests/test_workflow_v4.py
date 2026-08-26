@@ -695,7 +695,7 @@ class PersistenceV4Tests(unittest.TestCase):
             self.assertEqual(migrated.get_goal(goal_id).objective, "Quality test")
             check = sqlite3.connect(database)
             try:
-                self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 17)
+                self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 18)
             finally:
                 check.close()
             migrated._migrate_v4()

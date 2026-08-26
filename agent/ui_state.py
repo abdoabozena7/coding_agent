@@ -1221,7 +1221,7 @@ class WorkspaceUIStore:
                 "starting": ("running", True),
                 "working": ("running", True),
                 "waiting_for_process": ("running", True),
-                "retrying": ("recovering", False),
+                "retrying": ("recovering", True),
                 "paused": ("paused", False),
                 "reviewing": ("reviewing", True),
                 "completed": ("completed", False),
@@ -2179,7 +2179,7 @@ class WorkspaceUIStore:
                         # model step.
                         self._status = "recovering"
                         self._waiting_on = "coordinator"
-                        self._resume_action = "Retry"
+                        self._resume_action = ""
                     self.set_activity(
                         ActivityStage.PLANNING,
                         "Plan contract failed — repairing the saved plan",
@@ -2195,7 +2195,7 @@ class WorkspaceUIStore:
                         self._runtime_phase = "retrying"
                         self._status = "recovering"
                         self._waiting_on = "coordinator"
-                        self._resume_action = "Retry"
+                        self._resume_action = ""
                         self._progress = replace(
                             self._progress,
                             phase="retrying",
@@ -2267,13 +2267,47 @@ class WorkspaceUIStore:
             self.set_activity(ActivityStage.PLANNING, "The plan is ready")
             return
         if normalized == "retry_wait":
+            stage_name = str(data.get("stage") or "saved stage").replace("_", " ")
+            attempt = int(data.get("attempt") or data.get("attempts") or 0)
+            model = str(data.get("model") or "").strip()
+            try:
+                next_retry = (
+                    time.strftime(
+                        "%H:%M:%S",
+                        time.localtime(float(data.get("retry_not_before"))),
+                    )
+                    if data.get("retry_not_before")
+                    else ""
+                )
+            except (TypeError, ValueError, OSError):
+                next_retry = ""
+            detail = " · ".join(
+                item
+                for item in (
+                    stage_name,
+                    f"attempt {attempt}" if attempt else "",
+                    model,
+                    f"next {next_retry}" if next_retry else "",
+                )
+                if item
+            )
             with self._lock:
+                self._runtime_phase = "retrying"
+                self._status = "recovering"
+                self._waiting_on = str(data.get("waiting_on") or "model")
+                self._resume_action = ""
                 self._progress = replace(
                     self._progress,
                     retry_count=self._progress.retry_count + 1,
                     retry_reason=" ".join(str(message or "Waiting before retry").split()),
+                    phase="retrying",
+                    active_operation=f"Recovering {detail}" if detail else "Recovering saved stage",
                 )
-            self.set_activity(ActivityStage.CHECKING, message or "Waiting before retry", running=True)
+            self.set_activity(
+                ActivityStage.CHECKING,
+                f"Recovering · {detail}" if detail else message or "Waiting before retry",
+                running=True,
+            )
             return
         if normalized == "questions":
             self.set_activity(ActivityStage.PAUSED, message or "Your input is needed", running=False)

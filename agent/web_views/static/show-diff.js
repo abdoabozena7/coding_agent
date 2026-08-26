@@ -1,10 +1,34 @@
 (() => {
   "use strict";
 
+  const workspaceParams = new URLSearchParams(location.search);
+  document.documentElement.dataset.embedded = String(workspaceParams.get("embedded") === "1");
+  document.documentElement.dataset.theme = workspaceParams.get("theme") === "light" ? "light" : "dark";
+  document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
+  window.addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.data?.type !== "ga3bad-theme") return;
+    document.documentElement.dataset.theme = event.data.theme === "light" ? "light" : "dark";
+    document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
+  });
+
   const $ = (id) => document.getElementById(id);
   const sessionId = location.pathname.match(/^\/sessions\/([^/]+)\/show-diff\/?$/)?.[1] || "";
   const apiRoot = `/api/sessions/${encodeURIComponent(sessionId)}/show-diff`;
-  const state = { snapshot: null, detail: null, changeId: "", filePath: "", query: "", source: null, refreshTimer: null, signature: "" };
+  const state = { snapshot: null, detail: null, changeId: "", filePath: "", query: "", source: null, refreshTimer: null, signature: "", workspaceActive: true };
+
+  window.addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.data?.type !== "ga3bad-workspace-visibility") return;
+    const active = Boolean(event.data.active);
+    if (state.workspaceActive === active) return;
+    state.workspaceActive = active;
+    if (!active) {
+      state.source?.close();
+      state.source = null;
+      clearTimeout(state.refreshTimer);
+      return;
+    }
+    refresh().then(connectEvents);
+  });
 
   function element(tag, attrs = {}, children = []) {
     const node = document.createElement(tag);
@@ -218,6 +242,7 @@
   }
 
   function connectEvents() {
+    if (!state.workspaceActive) return;
     state.source?.close();
     state.source = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?observer=1`);
     state.source.addEventListener("activity", scheduleRefresh);
@@ -230,6 +255,14 @@
   });
   $("fileSearch").addEventListener("input", (event) => { state.query = event.target.value; renderFiles(); });
   $("copyAllButton").addEventListener("click", () => copyText(state.detail?.diff, "Full diff copied"));
+  $("advancedLink").addEventListener("click", (event) => {
+    if (workspaceParams.get("embedded") !== "1" || window.parent === window) return;
+    event.preventDefault();
+    window.parent.postMessage(
+      { type: "ga3bad-workspace-navigate", view: "advanced-tracing", hash: "changes" },
+      location.origin,
+    );
+  });
   window.addEventListener("keydown", (event) => {
     if (event.key === "/" && document.activeElement !== $("fileSearch")) { event.preventDefault(); $("fileSearch").focus(); }
     if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "c") { event.preventDefault(); copyText(state.detail?.diff, "Full diff copied"); }
@@ -242,5 +275,5 @@
     return;
   }
   refresh({ initial: true }).then(connectEvents);
-  setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+  setInterval(() => { if (state.workspaceActive && !document.hidden) refresh(); }, 3000);
 })();

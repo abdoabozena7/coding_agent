@@ -426,8 +426,10 @@ def test_repeated_successful_reads_are_not_durable_progress() -> None:
             runtime.run_slice(steps=1)
             runtime.run_slice(steps=1)
             goal = runtime.active_goal()
-            assert goal.metadata["no_progress_slices"] == 2
-            assert goal.metadata["goal_attempt"] == 2
+            assert goal.metadata["no_progress_slices"] == 1
+            assert goal.metadata["goal_attempt"] == 1
+            assert goal.status is GoalStatus.RECOVERING
+            assert goal.metadata["recovery_strategy"] == "repair_packet_from_exact_error"
             assert goal.metadata["auto_retryable"]
         finally:
             store.close()

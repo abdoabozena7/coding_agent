@@ -20,14 +20,16 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 from ..store import NotFoundError, StalePlanError, StateStoreError
-from ..runtime import ProviderUnavailableError
+from ..runtime import ProviderUnavailableError, RuntimeStateError
 from ..events import LiveWorkflowEventV1
 from .schemas import (
+    ChatRequestPayload,
     ExplanationRequestPayload,
     PlanApprovalPayload,
     PlanDocumentPayload,
     PlanPayload,
     PlanRequestPayload,
+    ProjectSelectionRequest,
     QueuePromptPayload,
     QueueReorderPayload,
     ReviewSubmissionPayload,
@@ -40,8 +42,17 @@ from .service import CoreWebAdapter
 
 
 VIEWS = frozenset({
-    "plan", "live", "thread", "review", "agents", "execution", "history",
+    "chat", "plan", "live", "thread", "review", "agents", "execution", "history",
     "tree", "diff", "show-diff", "advanced-tracing", "output",
+})
+
+# These are query destinations inside the unified Chat shell, not standalone
+# server views.  Keep the allow-list next to the legacy route list so the
+# authentication redirect can preserve an exact project + section selection
+# without reflecting arbitrary query text.
+CHAT_WORKSPACE_VIEWS = frozenset({
+    "plan", "overview", "agents", "timeline", "changes", "evidence", "files",
+    "problems", "prompts", "context", "live", "show-diff", "advanced-tracing",
 })
 
 
@@ -53,6 +64,18 @@ def _set_web_control_connected(runtime: Any, connected: bool) -> None:
     sink = getattr(runtime, "web_control_state_sink", None)
     if callable(sink):
         sink(value)
+
+
+def _is_proactor_accept_shutdown(context: dict[str, Any]) -> bool:
+    """Recognize Python/Windows' benign accept callback race at server stop."""
+
+    if not isinstance(context.get("exception"), AssertionError):
+        return False
+    callback_context = " ".join(
+        str(context.get(key, ""))
+        for key in ("message", "handle", "source_traceback")
+    ).casefold()
+    return "_start_serving" in callback_context and "proactor" in callback_context
 
 
 def _error_code(message: str, status: int) -> str:
@@ -127,17 +150,23 @@ def create_app(adapter: CoreWebAdapter, security: SessionSecurity) -> FastAPI:
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
+        # The unified workspace renders every view natively. No route needs to
+        # be embedded, even by the authenticated loopback origin.
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+            "img-src 'self' data:; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; "
             "base-uri 'none'; form-action 'self'"
         )
         return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_request: Request, exc: RequestValidationError):
-        return _error("Request validation failed.", 422, details=exc.errors())
+        # Pydantic may retain the originating ValueError in ``ctx``.  Convert
+        # it to text before handing the payload to JSONResponse so malformed
+        # input always produces a stable 422 instead of crashing the handler.
+        details = json.loads(json.dumps(exc.errors(), default=str))
+        return _error("Request validation failed.", 422, details=details)
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException):
@@ -158,6 +187,13 @@ def create_app(adapter: CoreWebAdapter, security: SessionSecurity) -> FastAPI:
     @app.exception_handler(StateStoreError)
     async def state_conflict(_request: Request, exc: StateStoreError):
         return _error(str(exc), 409)
+
+    @app.exception_handler(RuntimeStateError)
+    async def runtime_conflict(_request: Request, exc: RuntimeStateError):
+        # A second prompt at a durable workflow boundary is a user-visible
+        # conflict, not an ASGI failure. Keep Uvicorn quiet and let the client
+        # preserve the unsent text while it offers resume/queue/cancel.
+        return _error(str(exc), 409, saved_stage=True)
 
     @app.exception_handler(ProviderUnavailableError)
     async def provider_unavailable(_request: Request, exc: ProviderUnavailableError):
@@ -182,34 +218,58 @@ def create_app(adapter: CoreWebAdapter, security: SessionSecurity) -> FastAPI:
             status_code=307,
         )
 
+    @app.get("/chat")
+    async def chat_shortcut(request: Request):
+        """Keep `/chat` memorable while preserving the session handshake."""
+
+        token = request.query_params.get("token", "")
+        suffix = f"?{urlencode({'token': token})}" if token else ""
+        return RedirectResponse(
+            f"/sessions/{adapter.session_id}/chat{suffix}",
+            status_code=307,
+        )
+
     @app.get("/sessions/{session_id}/{view_name}")
     async def shell(request: Request, session_id: str, view_name: str):
         if session_id != adapter.session_id or view_name not in VIEWS:
             raise HTTPException(status_code=404, detail="view not found")
+        standalone_chat = view_name == "chat"
         standalone_trace = view_name == "advanced-tracing"
         standalone_diff = view_name == "show-diff"
-        standalone_output = view_name == "output"
         public_view = (
-            "advanced-tracing"
-            if standalone_trace
+            "chat"
+            if standalone_chat or view_name == "output"
             else (
-                "show-diff"
-                if standalone_diff
+                "advanced-tracing"
+                if standalone_trace
                 else (
-                    "output"
-                    if standalone_output
+                    "show-diff"
+                    if standalone_diff
                     else ("plan" if view_name == "plan" else "live")
                 )
             )
         )
-        if not standalone_trace and not standalone_diff and not standalone_output:
+        if not standalone_trace and not standalone_diff:
             adapter.request_view(public_view)
         token = request.query_params.get("token", "")
         if token:
             if not security.validate_handshake(token):
                 raise HTTPException(status_code=401, detail="invalid or expired session token")
+            # A terminal-initiated Chat launch is a fresh workspace entry, not
+            # implicit permission to surface the last durable conversation.
+            # Preserve the one-shot project gate across the auth redirect; the
+            # client removes it only after the user explicitly picks a project.
+            redirect_query: dict[str, str] = {}
+            if request.query_params.get("fresh") == "1":
+                redirect_query["fresh"] = "1"
+            if standalone_chat and request.query_params.get("new") == "1":
+                redirect_query["new"] = "1"
+            requested_workspace = str(request.query_params.get("view") or "")
+            if standalone_chat and requested_workspace in CHAT_WORKSPACE_VIEWS:
+                redirect_query["view"] = requested_workspace
+            fresh_query = f"?{urlencode(redirect_query)}" if redirect_query else ""
             response = RedirectResponse(
-                f"/sessions/{session_id}/{public_view}",
+                f"/sessions/{session_id}/{public_view}{fresh_query}",
                 status_code=303,
             )
             response.set_cookie(
@@ -240,14 +300,16 @@ def create_app(adapter: CoreWebAdapter, security: SessionSecurity) -> FastAPI:
             )
         return FileResponse(
             static_dir / (
-                "advanced-tracing.html"
-                if standalone_trace
+                "chat.html"
+                if standalone_chat
                 else (
-                    "show-diff.html"
-                    if standalone_diff
-                    else "output.html"
-                    if standalone_output
-                    else "index.html"
+                    "advanced-tracing.html"
+                    if standalone_trace
+                    else (
+                        "show-diff.html"
+                        if standalone_diff
+                        else "index.html"
+                    )
                 )
             ),
             media_type="text/html",
@@ -301,6 +363,20 @@ def create_app(adapter: CoreWebAdapter, security: SessionSecurity) -> FastAPI:
         check_session(session_id)
         return adapter.thread_snapshot(after_sequence=after_sequence, limit=limit)
 
+    @app.post("/api/sessions/{session_id}/chat")
+    async def submit_chat_message(session_id: str, payload: ChatRequestPayload):
+        check_session(session_id)
+        return await asyncio.to_thread(
+            adapter.submit_chat_message,
+            payload.text,
+            payload.attachments,
+        )
+
+    @app.get("/api/sessions/{session_id}/vision-capability")
+    async def get_vision_capability(session_id: str):
+        check_session(session_id)
+        return await asyncio.to_thread(adapter.vision_capability_snapshot)
+
     @app.get("/api/sessions/{session_id}/inspector")
     async def get_inspector(session_id: str, section: str | None = None):
         check_session(session_id)
@@ -310,6 +386,21 @@ def create_app(adapter: CoreWebAdapter, security: SessionSecurity) -> FastAPI:
     async def get_models(session_id: str):
         check_session(session_id)
         return await asyncio.to_thread(adapter.model_catalog_snapshot)
+
+    @app.get("/api/sessions/{session_id}/project-options")
+    async def get_project_options(session_id: str):
+        check_session(session_id)
+        return await asyncio.to_thread(adapter.project_options_snapshot)
+
+    @app.post("/api/sessions/{session_id}/project-select")
+    async def select_project(session_id: str, payload: ProjectSelectionRequest):
+        check_session(session_id)
+        return await asyncio.to_thread(adapter.select_project, payload)
+
+    @app.get("/api/sessions/{session_id}/project-launch/{launch_id}")
+    async def get_project_launch(session_id: str, launch_id: str):
+        check_session(session_id)
+        return adapter.project_launch_snapshot(launch_id)
 
     @app.get("/api/sessions/{session_id}/project-settings")
     async def get_project_settings(session_id: str):
@@ -695,6 +786,7 @@ class LocalWebServer:
         self._socket: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._server: uvicorn.Server | None = None
+        self._shutdown_requested = False
         self._opened_artifacts: set[str] = set()
         self._unsubscribe = runtime.events.subscribe(self._on_runtime_event)
         self.port = 0
@@ -742,9 +834,10 @@ class LocalWebServer:
         )
         self._server = uvicorn.Server(config)
         self._socket = sock
+        self._shutdown_requested = False
         self._thread = threading.Thread(
-            target=self._server.run,
-            kwargs={"sockets": [sock]},
+            target=self._run_server,
+            args=(sock,),
             name="ga3bad-local-web",
             daemon=True,
         )
@@ -763,6 +856,37 @@ class LocalWebServer:
         self.stop()
         raise RuntimeError("GA3BAD local web server did not start")
 
+    def _run_server(self, sock: socket.socket) -> None:
+        """Run Uvicorn with one narrow Windows shutdown-race filter."""
+
+        server = self._server
+        if server is None:
+            return
+
+        async def serve() -> None:
+            loop = asyncio.get_running_loop()
+            previous = loop.get_exception_handler()
+
+            def handle_exception(
+                active_loop: asyncio.AbstractEventLoop,
+                context: dict[str, Any],
+            ) -> None:
+                if self._shutdown_requested and _is_proactor_accept_shutdown(context):
+                    return
+                if previous is not None:
+                    previous(active_loop, context)
+                else:
+                    active_loop.default_exception_handler(context)
+
+            loop.set_exception_handler(handle_exception)
+            try:
+                await server.serve(sockets=[sock])
+            finally:
+                loop.set_exception_handler(previous)
+
+        with asyncio.Runner(loop_factory=server.config.get_loop_factory()) as runner:
+            runner.run(serve())
+
     def url_for(self, view_name: str, *, include_token: bool = True) -> str:
         if view_name not in VIEWS:
             raise ValueError(f"unknown local web view: {view_name}")
@@ -772,9 +896,21 @@ class LocalWebServer:
         return base + ("?" + urlencode({"token": self.security.token}) if include_token else "")
 
     def open_view(self, view_name: str) -> dict[str, Any]:
-        if view_name not in {"advanced-tracing", "show-diff", "output"}:
+        if view_name == "output":
+            view_name = "chat"
+        if view_name not in {"advanced-tracing", "show-diff"}:
             self.adapter.request_view(view_name)
-        url = self.url_for(view_name)
+        # Every user-facing browser entry opens the Codex-style shell.  The
+        # purpose-built Plan, Live, Diff and Trace pages remain available as
+        # embedded compatibility surfaces inside it.
+        workspace_view = (
+            view_name
+            if view_name in {"plan", "live", "show-diff", "advanced-tracing"}
+            else "live"
+        )
+        url = self.url_for("chat")
+        if view_name != "chat":
+            url += "&" + urlencode({"view": workspace_view})
         opened = bool(webbrowser.open(url, new=2))
         self.adapter.events.publish(
             "web.view.opened",
@@ -795,6 +931,7 @@ class LocalWebServer:
 
     def stop(self, timeout: float = 5.0) -> None:
         _set_web_control_connected(self.runtime, False)
+        self._shutdown_requested = True
         self.security.invalidate()
         if self._unsubscribe is not None:
             self._unsubscribe()

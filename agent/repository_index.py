@@ -711,6 +711,24 @@ class RepositoryIndex:
             for part in PurePosixPath(str(relative_path).replace("\\", "/")).parts[:-1]
         )
 
+    def has_indexable_files(self, *, suffixes: Iterable[str] | None = None) -> bool:
+        """Cheaply determine whether a source-index warmup has useful work.
+
+        This intentionally performs no parsing, embedding, cache write, or
+        progress publication.  A new/empty workspace is a meaningful intake
+        fact and should not look as though an indexer is doing work on it.
+        """
+
+        allowed = {item.casefold() for item in (suffixes or self._INDEXABLE_SUFFIXES)}
+        skipped = {item.casefold() for item in self._SKIP_DIRS}
+        for root, directories, filenames in os.walk(self.workspace, topdown=True):
+            directories[:] = [
+                name for name in directories if name.casefold() not in skipped
+            ]
+            if any(Path(filename).suffix.casefold() in allowed for filename in filenames):
+                return True
+        return False
+
     def update_all(
         self,
         *,

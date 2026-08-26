@@ -133,9 +133,9 @@ def parse_command(line: str) -> UserCommand:
     rest = parts[1].strip() if len(parts) == 2 else ""
 
     no_argument_commands = {
+        "chat": InternalActionKind.CHAT,
         "ultra-plan": CommandKind.PLAN,
         "live": CommandKind.LIVE,
-        "output": CommandKind.OUTPUT,
         "todo": CommandKind.TODO,
         "show-diff": CommandKind.SHOW_DIFF,
         "advanced-tracing": CommandKind.ADVANCED_TRACING,

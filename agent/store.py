@@ -91,6 +91,12 @@ from .swarm_protocol import (
     SwarmMessageV1,
 )
 from .workflow import AgentRegistryEntryV1, AgentState
+from .reasoning import (
+    ReasoningCycleState,
+    ReasoningCycleV1,
+    RecoveryAttemptOutcome,
+    RecoveryAttemptV1,
+)
 from .goal_outcome import (
     FinalAcceptanceEvidenceV1,
     FinalAcceptanceGate,
@@ -114,7 +120,7 @@ from .orchestration import (
 )
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 DEFAULT_SESSION_ID = "workspace-session"
 MAX_PENDING_PROMPTS = 10
 
@@ -461,6 +467,9 @@ class StateStore:
                     existing = 16
                 if existing < 17:
                     self._migrate_v17()
+                    existing = 17
+                if existing < 18:
+                    self._migrate_v18()
                 journal_columns = {
                     str(row[1])
                     for row in self._connection.execute(
@@ -1797,6 +1806,112 @@ class StateStore:
         """
         self._connection.executescript(schema)
 
+    def _migrate_v18(self) -> None:
+        """Add durable public reasoning, deduplicated recovery, and owner state."""
+
+        schema = """
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS reasoning_cycles (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES workflow_sessions(id) ON DELETE CASCADE,
+            goal_id TEXT REFERENCES goals(id) ON DELETE CASCADE,
+            plan_revision INTEGER,
+            task_id TEXT,
+            parent_cycle_id TEXT REFERENCES reasoning_cycles(id) ON DELETE SET NULL,
+            actor_kind TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            intent TEXT NOT NULL,
+            basis TEXT NOT NULL,
+            expected_evidence TEXT NOT NULL,
+            verification_strategy TEXT NOT NULL,
+            execution_mode TEXT NOT NULL,
+            target TEXT NOT NULL,
+            state TEXT NOT NULL,
+            action_count INTEGER NOT NULL,
+            observed_result TEXT NOT NULL,
+            evidence_refs_json TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            next_decision TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_reasoning_cycle_session
+            ON reasoning_cycles(session_id,created_at,id);
+        CREATE INDEX IF NOT EXISTS idx_reasoning_cycle_goal_actor
+            ON reasoning_cycles(goal_id,actor_id,state,updated_at);
+        CREATE TABLE IF NOT EXISTS reasoning_cycle_links (
+            cycle_id TEXT NOT NULL REFERENCES reasoning_cycles(id) ON DELETE CASCADE,
+            entity_kind TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            relation TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(cycle_id,entity_kind,entity_id,relation)
+        );
+        CREATE INDEX IF NOT EXISTS idx_reasoning_cycle_link_entity
+            ON reasoning_cycle_links(entity_kind,entity_id);
+        CREATE TABLE IF NOT EXISTS recovery_attempts (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES workflow_sessions(id) ON DELETE CASCADE,
+            goal_id TEXT REFERENCES goals(id) ON DELETE CASCADE,
+            stage TEXT NOT NULL,
+            checkpoint_fingerprint TEXT NOT NULL,
+            input_fingerprint TEXT NOT NULL,
+            output_fingerprint TEXT NOT NULL,
+            model_fingerprint TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            strategy_fingerprint TEXT NOT NULL,
+            source_run_id TEXT NOT NULL,
+            mutation_sequence INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            error TEXT NOT NULL,
+            retry_not_before REAL,
+            external_state_fingerprint TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            completed_at TEXT,
+            UNIQUE(
+                session_id,checkpoint_fingerprint,input_fingerprint,
+                model_fingerprint,strategy_fingerprint,external_state_fingerprint
+            )
+        );
+        CREATE INDEX IF NOT EXISTS idx_recovery_attempt_stage
+            ON recovery_attempts(session_id,stage,created_at);
+        CREATE TABLE IF NOT EXISTS workflow_execution_leases (
+            session_id TEXT PRIMARY KEY REFERENCES workflow_sessions(id) ON DELETE CASCADE,
+            goal_id TEXT REFERENCES goals(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL,
+            process_id INTEGER NOT NULL,
+            host TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            action_id TEXT NOT NULL,
+            lease_state TEXT NOT NULL,
+            heartbeat_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            resume_metadata_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chat_attachments (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES workflow_sessions(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            byte_size INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            storage_path TEXT NOT NULL,
+            model_fingerprint TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT,
+            UNIQUE(session_id,sha256,model_fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_attachments_session
+            ON chat_attachments(session_id,status,created_at);
+        PRAGMA user_version=18;
+        COMMIT;
+        """
+        self._connection.executescript(schema)
+
     def _remove_legacy_recovery_baselines(self) -> None:
         """Remove only recorded full-copy baselines under agent-owned state."""
 
@@ -1887,7 +2002,11 @@ class StateStore:
                 self._connection.execute("BEGIN IMMEDIATE")
                 yield self._connection
                 self._connection.execute("COMMIT")
-            except Exception:
+            except BaseException:
+                # KeyboardInterrupt/SystemExit can arrive while Ctrl+C is
+                # checkpointing a live workflow. SQLite must still leave the
+                # explicit transaction before the outer shutdown handler makes
+                # its second best-effort checkpoint.
                 try:
                     self._connection.execute("ROLLBACK")
                 except sqlite3.DatabaseError:
@@ -1944,6 +2063,671 @@ class StateStore:
                 entity_type=entity_type,
                 entity_id=entity_id,
                 payload=payload,
+            )
+
+    @staticmethod
+    def _reasoning_cycle_from_row(row: sqlite3.Row) -> ReasoningCycleV1:
+        return ReasoningCycleV1(
+            id=row["id"],
+            session_id=row["session_id"],
+            goal_id=row["goal_id"],
+            plan_revision=row["plan_revision"],
+            task_id=row["task_id"],
+            parent_cycle_id=row["parent_cycle_id"],
+            actor_kind=row["actor_kind"],
+            actor_id=row["actor_id"],
+            intent=row["intent"],
+            basis=row["basis"],
+            expected_evidence=row["expected_evidence"],
+            verification_strategy=row["verification_strategy"],
+            execution_mode=row["execution_mode"],
+            target=row["target"],
+            state=ReasoningCycleState(row["state"]),
+            action_count=int(row["action_count"]),
+            observed_result=row["observed_result"],
+            evidence_refs=tuple(_loads(row["evidence_refs_json"], [])),
+            verdict=row["verdict"],
+            next_decision=row["next_decision"],
+            version=int(row["version"]),
+            created_at=_dt(row["created_at"]),
+            updated_at=_dt(row["updated_at"]),
+            completed_at=_dt(row["completed_at"]),
+        )
+
+    def create_reasoning_cycle(
+        self,
+        *,
+        session_id: str,
+        actor_id: str,
+        intent: str,
+        basis: str,
+        expected_evidence: str,
+        verification_strategy: str,
+        goal_id: str | None = None,
+        plan_revision: int | None = None,
+        task_id: str | None = None,
+        parent_cycle_id: str | None = None,
+        actor_kind: str = "coordinator",
+        execution_mode: str = "direct",
+        target: str = "",
+    ) -> ReasoningCycleV1:
+        item = ReasoningCycleV1(
+            id=new_id("reasoning-cycle"),
+            session_id=str(session_id),
+            goal_id=goal_id,
+            plan_revision=plan_revision,
+            task_id=task_id,
+            parent_cycle_id=parent_cycle_id,
+            actor_kind=str(actor_kind),
+            actor_id=str(actor_id),
+            intent=intent,
+            basis=basis,
+            expected_evidence=expected_evidence,
+            verification_strategy=verification_strategy,
+            execution_mode=execution_mode,
+            target=str(target),
+        )
+        with self.transaction() as connection:
+            open_row = connection.execute(
+                "SELECT id,state FROM reasoning_cycles WHERE session_id=? AND actor_id=? "
+                "AND state NOT IN ('confirmed','partial','failed','superseded') "
+                "ORDER BY created_at DESC,id DESC LIMIT 1",
+                (item.session_id, item.actor_id),
+            ).fetchone()
+            if open_row is not None:
+                raise StateStoreError(
+                    f"actor {item.actor_id} already has open reasoning cycle {open_row['id']}"
+                )
+            connection.execute(
+                "INSERT INTO reasoning_cycles("
+                "id,session_id,goal_id,plan_revision,task_id,parent_cycle_id,actor_kind,actor_id,"
+                "intent,basis,expected_evidence,verification_strategy,execution_mode,target,state,"
+                "action_count,observed_result,evidence_refs_json,verdict,next_decision,version,"
+                "created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    item.id, item.session_id, item.goal_id, item.plan_revision, item.task_id,
+                    item.parent_cycle_id, item.actor_kind, item.actor_id, item.intent, item.basis,
+                    item.expected_evidence, item.verification_strategy, item.execution_mode,
+                    item.target, item.state.value, item.action_count, item.observed_result,
+                    _json(item.evidence_refs), item.verdict, item.next_decision, item.version,
+                    _iso(item.created_at), _iso(item.updated_at), None,
+                ),
+            )
+            self._event(
+                connection,
+                "reasoning_cycle.started",
+                goal_id=item.goal_id,
+                entity_type="reasoning_cycle",
+                entity_id=item.id,
+                payload={
+                    "cycle_id": item.id,
+                    "actor": item.actor_id,
+                    "actor_kind": item.actor_kind,
+                    "intent": item.intent,
+                    "basis": item.basis,
+                    "expected_evidence": item.expected_evidence,
+                    "verification_strategy": item.verification_strategy,
+                    "execution_mode": item.execution_mode,
+                    "target": item.target,
+                    "state": item.state.value,
+                    "task_id": item.task_id,
+                },
+            )
+        return item
+
+    def get_reasoning_cycle(self, cycle_id: str) -> ReasoningCycleV1:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM reasoning_cycles WHERE id=?", (str(cycle_id),)
+            ).fetchone()
+        if row is None:
+            raise NotFoundError(f"reasoning cycle not found: {cycle_id}")
+        return self._reasoning_cycle_from_row(row)
+
+    def get_open_reasoning_cycle(
+        self,
+        session_id: str,
+        actor_id: str,
+    ) -> ReasoningCycleV1 | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM reasoning_cycles WHERE session_id=? AND actor_id=? "
+                "AND state NOT IN ('confirmed','partial','failed','superseded') "
+                "ORDER BY created_at DESC,id DESC LIMIT 1",
+                (str(session_id), str(actor_id)),
+            ).fetchone()
+        return self._reasoning_cycle_from_row(row) if row is not None else None
+
+    def list_reasoning_cycles(
+        self,
+        session_id: str,
+        *,
+        goal_id: str | None = None,
+        limit: int = 500,
+    ) -> tuple[ReasoningCycleV1, ...]:
+        sql = "SELECT * FROM reasoning_cycles WHERE session_id=?"
+        params: list[Any] = [str(session_id)]
+        if goal_id is not None:
+            sql += " AND goal_id=?"
+            params.append(str(goal_id))
+        sql += " ORDER BY created_at,id LIMIT ?"
+        params.append(max(1, min(int(limit), 5_000)))
+        with self._lock:
+            rows = self._connection.execute(sql, tuple(params)).fetchall()
+        return tuple(self._reasoning_cycle_from_row(row) for row in rows)
+
+    def transition_reasoning_cycle(
+        self,
+        cycle_id: str,
+        state: ReasoningCycleState | str,
+        *,
+        observed_result: str | None = None,
+        evidence_refs: Iterable[str] | None = None,
+        verdict: str | None = None,
+        next_decision: str | None = None,
+        increment_actions: bool = False,
+    ) -> ReasoningCycleV1:
+        target = ReasoningCycleState(state)
+        allowed = {
+            ReasoningCycleState.ANNOUNCED: {
+                ReasoningCycleState.EXECUTING,
+                ReasoningCycleState.FAILED,
+                ReasoningCycleState.SUPERSEDED,
+            },
+            ReasoningCycleState.EXECUTING: {
+                ReasoningCycleState.EXECUTING,
+                ReasoningCycleState.VERIFYING,
+                ReasoningCycleState.PARTIAL,
+                ReasoningCycleState.FAILED,
+            },
+            ReasoningCycleState.VERIFYING: {
+                ReasoningCycleState.VERIFYING,
+                ReasoningCycleState.CONFIRMED,
+                ReasoningCycleState.PARTIAL,
+                ReasoningCycleState.FAILED,
+            },
+        }
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM reasoning_cycles WHERE id=?", (str(cycle_id),)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"reasoning cycle not found: {cycle_id}")
+            current = self._reasoning_cycle_from_row(row)
+            if target not in allowed.get(current.state, set()):
+                raise StateStoreError(
+                    f"reasoning cycle cannot transition from {current.state.value} to {target.value}"
+                )
+            action_count = current.action_count + (1 if increment_actions else 0)
+            if action_count > 3:
+                raise StateStoreError("a logical reasoning cycle cannot execute more than three actions")
+            now = utc_now()
+            refs = (
+                tuple(dict.fromkeys(str(item).strip() for item in evidence_refs if str(item).strip()))
+                if evidence_refs is not None
+                else current.evidence_refs
+            )
+            terminal = target in {
+                ReasoningCycleState.CONFIRMED,
+                ReasoningCycleState.PARTIAL,
+                ReasoningCycleState.FAILED,
+                ReasoningCycleState.SUPERSEDED,
+            }
+            connection.execute(
+                "UPDATE reasoning_cycles SET state=?,action_count=?,observed_result=?,"
+                "evidence_refs_json=?,verdict=?,next_decision=?,updated_at=?,completed_at=? WHERE id=?",
+                (
+                    target.value,
+                    action_count,
+                    str(observed_result if observed_result is not None else current.observed_result)[:8_000],
+                    _json(refs),
+                    str(verdict if verdict is not None else current.verdict)[:100],
+                    str(next_decision if next_decision is not None else current.next_decision)[:2_000],
+                    _iso(now),
+                    _iso(now) if terminal else None,
+                    current.id,
+                ),
+            )
+            event_type = "reasoning_cycle.completed" if terminal else "reasoning_cycle.advanced"
+            self._event(
+                connection,
+                event_type,
+                goal_id=current.goal_id,
+                entity_type="reasoning_cycle",
+                entity_id=current.id,
+                payload={
+                    "cycle_id": current.id,
+                    "actor": current.actor_id,
+                    "from": current.state.value,
+                    "state": target.value,
+                    "action_count": action_count,
+                    "observed_result": str(observed_result or "")[:2_000],
+                    "evidence_refs": list(refs),
+                    "verdict": str(verdict or ""),
+                    "next_decision": str(next_decision or "")[:1_000],
+                },
+            )
+        return self.get_reasoning_cycle(cycle_id)
+
+    def link_reasoning_cycle(
+        self,
+        cycle_id: str,
+        entity_kind: str,
+        entity_id: str,
+        *,
+        relation: str,
+    ) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO reasoning_cycle_links("
+                "cycle_id,entity_kind,entity_id,relation,created_at) VALUES(?,?,?,?,?)",
+                (str(cycle_id), str(entity_kind), str(entity_id), str(relation), _iso(utc_now())),
+            )
+
+    def list_reasoning_cycle_links(self, cycle_id: str) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM reasoning_cycle_links WHERE cycle_id=? ORDER BY created_at,entity_kind,entity_id",
+                (str(cycle_id),),
+            ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    @staticmethod
+    def _recovery_attempt_from_row(row: sqlite3.Row) -> RecoveryAttemptV1:
+        return RecoveryAttemptV1(
+            id=row["id"],
+            session_id=row["session_id"],
+            goal_id=row["goal_id"],
+            stage=row["stage"],
+            checkpoint_fingerprint=row["checkpoint_fingerprint"],
+            input_fingerprint=row["input_fingerprint"],
+            output_fingerprint=row["output_fingerprint"],
+            model_fingerprint=row["model_fingerprint"],
+            strategy=row["strategy"],
+            strategy_fingerprint=row["strategy_fingerprint"],
+            source_run_id=row["source_run_id"],
+            mutation_sequence=int(row["mutation_sequence"]),
+            outcome=RecoveryAttemptOutcome(row["outcome"]),
+            error=row["error"],
+            retry_not_before=row["retry_not_before"],
+            external_state_fingerprint=row["external_state_fingerprint"],
+            version=int(row["version"]),
+            created_at=_dt(row["created_at"]),
+            completed_at=_dt(row["completed_at"]),
+        )
+
+    def begin_recovery_attempt(
+        self,
+        *,
+        session_id: str,
+        stage: str,
+        checkpoint_fingerprint: str,
+        input_fingerprint: str,
+        model_fingerprint: str,
+        strategy: str,
+        goal_id: str | None = None,
+        source_run_id: str = "",
+        mutation_sequence: int = 0,
+        retry_not_before: float | None = None,
+        external_state_fingerprint: str = "",
+    ) -> RecoveryAttemptV1:
+        strategy_fingerprint = RecoveryAttemptV1.fingerprint_for(
+            checkpoint_fingerprint=checkpoint_fingerprint,
+            input_fingerprint=input_fingerprint,
+            model_fingerprint=model_fingerprint,
+            strategy=strategy,
+            external_state_fingerprint=external_state_fingerprint,
+        )
+        item = RecoveryAttemptV1(
+            id=new_id("recovery-attempt"),
+            session_id=str(session_id),
+            goal_id=goal_id,
+            stage=stage,
+            checkpoint_fingerprint=str(checkpoint_fingerprint),
+            input_fingerprint=str(input_fingerprint),
+            model_fingerprint=str(model_fingerprint),
+            strategy=strategy,
+            strategy_fingerprint=strategy_fingerprint,
+            source_run_id=str(source_run_id),
+            mutation_sequence=int(mutation_sequence),
+            retry_not_before=retry_not_before,
+            external_state_fingerprint=str(external_state_fingerprint),
+        )
+        with self.transaction() as connection:
+            duplicate = connection.execute(
+                "SELECT id,outcome FROM recovery_attempts WHERE session_id=? "
+                "AND checkpoint_fingerprint=? AND input_fingerprint=? AND model_fingerprint=? "
+                "AND strategy_fingerprint=? AND external_state_fingerprint=?",
+                (
+                    item.session_id, item.checkpoint_fingerprint, item.input_fingerprint,
+                    item.model_fingerprint, item.strategy_fingerprint,
+                    item.external_state_fingerprint,
+                ),
+            ).fetchone()
+            if duplicate is not None:
+                raise StateStoreError(
+                    "duplicate recovery attempt rejected; change packet, model, strategy, or external state "
+                    f"(prior={duplicate['id']}, outcome={duplicate['outcome']})"
+                )
+            connection.execute(
+                "INSERT INTO recovery_attempts("
+                "id,session_id,goal_id,stage,checkpoint_fingerprint,input_fingerprint,"
+                "output_fingerprint,model_fingerprint,strategy,strategy_fingerprint,source_run_id,"
+                "mutation_sequence,outcome,error,retry_not_before,external_state_fingerprint,version,"
+                "created_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    item.id, item.session_id, item.goal_id, item.stage,
+                    item.checkpoint_fingerprint, item.input_fingerprint, "",
+                    item.model_fingerprint, item.strategy, item.strategy_fingerprint,
+                    item.source_run_id, item.mutation_sequence, item.outcome.value, "",
+                    item.retry_not_before, item.external_state_fingerprint, item.version,
+                    _iso(item.created_at), None,
+                ),
+            )
+            self._event(
+                connection,
+                "recovery.attempt_started",
+                goal_id=item.goal_id,
+                entity_type="recovery_attempt",
+                entity_id=item.id,
+                payload=item.to_dict(),
+            )
+        return item
+
+    def complete_recovery_attempt(
+        self,
+        attempt_id: str,
+        outcome: RecoveryAttemptOutcome | str,
+        *,
+        output_fingerprint: str = "",
+        error: str = "",
+        retry_not_before: float | None = None,
+    ) -> RecoveryAttemptV1:
+        target = RecoveryAttemptOutcome(outcome)
+        now = utc_now()
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM recovery_attempts WHERE id=?", (str(attempt_id),)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"recovery attempt not found: {attempt_id}")
+            connection.execute(
+                "UPDATE recovery_attempts SET outcome=?,output_fingerprint=?,error=?,"
+                "retry_not_before=?,completed_at=? WHERE id=?",
+                (
+                    target.value, str(output_fingerprint), str(error)[:4_000],
+                    retry_not_before, _iso(now), str(attempt_id),
+                ),
+            )
+            self._event(
+                connection,
+                "recovery.attempt_completed",
+                goal_id=row["goal_id"],
+                entity_type="recovery_attempt",
+                entity_id=str(attempt_id),
+                payload={
+                    "attempt_id": str(attempt_id),
+                    "stage": row["stage"],
+                    "strategy": row["strategy"],
+                    "outcome": target.value,
+                    "retry_not_before": retry_not_before,
+                    "workspace_mutated": int(row["mutation_sequence"]) > 0,
+                },
+            )
+        with self._lock:
+            updated = self._connection.execute(
+                "SELECT * FROM recovery_attempts WHERE id=?", (str(attempt_id),)
+            ).fetchone()
+        return self._recovery_attempt_from_row(updated)
+
+    def list_recovery_attempts(
+        self,
+        session_id: str,
+        *,
+        stage: str | None = None,
+        limit: int = 500,
+    ) -> tuple[RecoveryAttemptV1, ...]:
+        sql = "SELECT * FROM recovery_attempts WHERE session_id=?"
+        params: list[Any] = [str(session_id)]
+        if stage is not None:
+            sql += " AND stage=?"
+            params.append(str(stage))
+        sql += " ORDER BY created_at,id LIMIT ?"
+        params.append(max(1, min(int(limit), 5_000)))
+        with self._lock:
+            rows = self._connection.execute(sql, tuple(params)).fetchall()
+        return tuple(self._recovery_attempt_from_row(row) for row in rows)
+
+    def get_workflow_execution_lease(
+        self, session_id: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM workflow_execution_leases WHERE session_id=?",
+                (str(session_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["worker_id"] = result.pop("owner_id")
+        result["resume_metadata"] = _loads(
+            str(result.pop("resume_metadata_json") or "{}"), {}
+        )
+        result["lease_kind"] = "workflow"
+        return result
+
+    def claim_workflow_execution_lease(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        process_id: int,
+        host: str,
+        stage: str,
+        heartbeat_at: float,
+        expires_at: float,
+        goal_id: str | None = None,
+        action_id: str = "",
+        resume_metadata: Mapping[str, Any] | None = None,
+        allow_unexpired_takeover: bool = False,
+    ) -> bool:
+        """Atomically acquire an absent, expired, released, or self-owned lease."""
+
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM workflow_execution_leases WHERE session_id=?",
+                (str(session_id),),
+            ).fetchone()
+            if row is not None:
+                foreign_live = bool(
+                    str(row["owner_id"]) != str(owner_id)
+                    and str(row["lease_state"]) == "active"
+                    and float(row["expires_at"] or 0.0) > float(heartbeat_at)
+                )
+                if foreign_live and not allow_unexpired_takeover:
+                    return False
+            connection.execute(
+                "INSERT INTO workflow_execution_leases("
+                "session_id,goal_id,owner_id,process_id,host,stage,action_id,lease_state,"
+                "heartbeat_at,expires_at,resume_metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET goal_id=excluded.goal_id,"
+                "owner_id=excluded.owner_id,process_id=excluded.process_id,host=excluded.host,"
+                "stage=excluded.stage,action_id=excluded.action_id,lease_state='active',"
+                "heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,"
+                "resume_metadata_json=excluded.resume_metadata_json",
+                (
+                    str(session_id), goal_id, str(owner_id), int(process_id), str(host),
+                    str(stage), str(action_id), "active", float(heartbeat_at),
+                    float(expires_at), _json(dict(resume_metadata or {})),
+                ),
+            )
+            self._event(
+                connection,
+                "execution_lease.claimed",
+                goal_id=goal_id,
+                entity_type="execution_lease",
+                entity_id=str(session_id),
+                payload={
+                    "owner_id": str(owner_id),
+                    "stage": str(stage),
+                    "heartbeat_at": float(heartbeat_at),
+                    "expires_at": float(expires_at),
+                },
+            )
+        return True
+
+    def renew_workflow_execution_lease(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        stage: str,
+        heartbeat_at: float,
+        expires_at: float,
+        action_id: str = "",
+        goal_id: str | None = None,
+        resume_metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT owner_id FROM workflow_execution_leases WHERE session_id=?",
+                (str(session_id),),
+            ).fetchone()
+            if row is None or str(row["owner_id"]) != str(owner_id):
+                return False
+            connection.execute(
+                "UPDATE workflow_execution_leases SET goal_id=?,stage=?,action_id=?,"
+                "lease_state='active',heartbeat_at=?,expires_at=?,resume_metadata_json=? "
+                "WHERE session_id=? AND owner_id=?",
+                (
+                    goal_id, str(stage), str(action_id), float(heartbeat_at),
+                    float(expires_at), _json(dict(resume_metadata or {})),
+                    str(session_id), str(owner_id),
+                ),
+            )
+        return True
+
+    def release_workflow_execution_lease(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        stage: str,
+        lease_state: str = "released",
+        heartbeat_at: float,
+        resume_metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT goal_id,owner_id FROM workflow_execution_leases WHERE session_id=?",
+                (str(session_id),),
+            ).fetchone()
+            if row is None or str(row["owner_id"]) != str(owner_id):
+                return False
+            connection.execute(
+                "UPDATE workflow_execution_leases SET stage=?,lease_state=?,heartbeat_at=?,"
+                "expires_at=?,resume_metadata_json=? WHERE session_id=? AND owner_id=?",
+                (
+                    str(stage), str(lease_state), float(heartbeat_at),
+                    float(heartbeat_at), _json(dict(resume_metadata or {})),
+                    str(session_id), str(owner_id),
+                ),
+            )
+            self._event(
+                connection,
+                "execution_lease.released",
+                goal_id=row["goal_id"],
+                entity_type="execution_lease",
+                entity_id=str(session_id),
+                payload={
+                    "owner_id": str(owner_id),
+                    "stage": str(stage),
+                    "lease_state": str(lease_state),
+                },
+            )
+        return True
+
+    def save_chat_attachment(
+        self,
+        *,
+        attachment_id: str,
+        session_id: str,
+        filename: str,
+        mime_type: str,
+        byte_size: int,
+        sha256: str,
+        storage_path: str,
+        model_fingerprint: str,
+        status: str = "ready",
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO chat_attachments("
+                "id,session_id,filename,mime_type,byte_size,sha256,storage_path,"
+                "model_fingerprint,status,created_at,consumed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(session_id,sha256,model_fingerprint) DO UPDATE SET "
+                "filename=excluded.filename,mime_type=excluded.mime_type,"
+                "byte_size=excluded.byte_size,storage_path=excluded.storage_path,"
+                "status=excluded.status",
+                (
+                    str(attachment_id), str(session_id), str(filename),
+                    str(mime_type), int(byte_size), str(sha256), str(storage_path),
+                    str(model_fingerprint), str(status), _iso(now), None,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM chat_attachments WHERE session_id=? AND sha256=? "
+                "AND model_fingerprint=?",
+                (str(session_id), str(sha256), str(model_fingerprint)),
+            ).fetchone()
+            self._event(
+                connection,
+                "chat_attachment.saved",
+                entity_type="chat_attachment",
+                entity_id=str(row["id"]),
+                payload={
+                    "session_id": str(session_id),
+                    "mime_type": str(mime_type),
+                    "byte_size": int(byte_size),
+                    "sha256": str(sha256),
+                    "model_fingerprint": str(model_fingerprint),
+                },
+            )
+        return dict(row)
+
+    def list_chat_attachments(
+        self,
+        session_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> tuple[dict[str, Any], ...]:
+        sql = "SELECT * FROM chat_attachments WHERE session_id=?"
+        params: list[Any] = [str(session_id)]
+        if status is not None:
+            sql += " AND status=?"
+            params.append(str(status))
+        sql += " ORDER BY created_at,id LIMIT ?"
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._connection.execute(sql, tuple(params)).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def consume_chat_attachments(
+        self,
+        session_id: str,
+        attachment_ids: Iterable[str],
+    ) -> None:
+        ids = tuple(dict.fromkeys(str(item) for item in attachment_ids if str(item)))
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self.transaction() as connection:
+            connection.execute(
+                f"UPDATE chat_attachments SET status='consumed',consumed_at=? "
+                f"WHERE session_id=? AND id IN ({placeholders})",
+                (_iso(utc_now()), str(session_id), *ids),
             )
 
     def create_goal(
@@ -7622,7 +8406,14 @@ class StateStore:
         return self.get_workflow_session(session_id)
 
     def get_workflow_session(self, session_id: str) -> dict[str, Any]:
-        row = self._connection.execute("SELECT * FROM workflow_sessions WHERE id=?", (session_id,)).fetchone()
+        # Web polling and a submitted turn can read the same project from
+        # different threads. Keep this authority read on the same connection
+        # lock used by session mutations so it cannot interleave with a
+        # multi-statement transition and report a transient missing row.
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM workflow_sessions WHERE id=?", (session_id,)
+            ).fetchone()
         if row is None:
             raise NotFoundError(f"workflow session not found: {session_id}")
         return {**dict(row), "state": _loads(row["state_json"], {})}

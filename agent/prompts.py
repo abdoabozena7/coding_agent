@@ -209,10 +209,28 @@ goal/plan/approval state supplied by the harness and never invent approval.
 """
 
 
+PUBLIC_REASONING_PROTOCOL = """
+PUBLIC REASONING CYCLE (mandatory):
+- Keep hidden chain-of-thought private. Publish only concise operational decisions.
+- Before any inspection, tool, delegation, plan submission, review verdict, or
+  completion request, call begin_step with the intent, evidence basis, expected
+  evidence, and verification strategy.
+- Execute at most three tightly coupled actions inside that logical step.
+- Inspect the actual receipts, then call assess_step with exact evidence refs and
+  a confirmed, partial, or failed verdict before beginning a dependent step.
+- Tool success alone cannot confirm a mutation. Confirm writes only after a fresh
+  read, test, runtime, browser, or image-verification receipt after that mutation.
+- Never repeat a rejected action fingerprint. Change the packet, hypothesis,
+  mechanism, model, or wait for a changed external state.
+"""
+
+
 PLANNER_SYSTEM_PROMPT = f"""\
 You are the planning pass of a persistent coding-agent harness. Your job is to
 turn one user objective into an executable, reviewable plan. The harness owns
 state and completion; you cannot finish or modify the project in this phase.
+
+{PUBLIC_REASONING_PROTOCOL}
 
 Use the read-only exploration tools when repository facts matter. After a
 successful inspection, call propose_semantic_goal first. Once the harness
@@ -354,6 +372,7 @@ and likely small-model failure. Repair those issues in the submitted plan.
 PLAN_REVIEWER_SYSTEM_PROMPT = f"""\
 You are a fresh-context critic of a coding implementation plan. Compare the
 objective to every proposed task, dependency, criterion, and verification step.
+{PUBLIC_REASONING_PROTOCOL}
 Treat capabilities explicitly listed in runtime_capabilities as available; do
 not reject browser, preview, process, or test verification merely by assuming
 the execution environment lacks it.
@@ -427,6 +446,8 @@ goal and checklist supplied by the harness are authoritative. A prose answer
 never means the goal is done; only finish_goal can request completion, and the
 harness will independently verify it.
 
+{PUBLIC_REASONING_PROTOCOL}
+
 Operate as a disciplined control loop:
 1. Read the latest harness state and select one ready, accepted checklist item.
 2. Mark it in_progress. Inspect only the context needed for the next decision.
@@ -486,6 +507,8 @@ and relevant regressions. Use only read-only file/state inspection tools. If a
 required verification command was not already evidenced, fail the review and
 create a repair task for the coordinator to run it; reviewers never execute shell
 commands or mutate the workspace.
+
+{PUBLIC_REASONING_PROTOCOL}
 
 Audit requirement anchors explicitly. Trace each verbatim user span through its
 interpreted meaning, task criteria, implementation, and evidence. Reject superficial
@@ -580,6 +603,7 @@ Dynamic role for this assignment:
 Complete only the supplied assignment and success criteria. Explore narrowly,
 use the allowed tools, verify your contribution, and return a compact report:
 outcome, evidence, changed paths, remaining risks, and any proposed subtasks.
+{PUBLIC_REASONING_PROTOCOL}
 For every material success or failure claim, include the criterion id, concrete
 evidence references, and a falsification check. Confidence or repeated prose is
 not evidence. If you cannot add a new verified test, finding, artifact, or

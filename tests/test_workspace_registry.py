@@ -37,6 +37,28 @@ class WorkspaceRegistryTests(unittest.TestCase):
         self.assertEqual(Path(values[0]["path"]), available)
         self.assertTrue(values[0]["available"])
 
+    def test_none_limit_returns_every_registered_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_home = Path(directory) / "state"
+            projects = [Path(directory) / f"project-{index}" for index in range(15)]
+            for project in projects:
+                project.mkdir()
+            with mock.patch.dict(os.environ, {"GA3BAD_STATE_HOME": str(state_home)}):
+                path = registry_path()
+                path.parent.mkdir(parents=True)
+                path.write_text(
+                    json.dumps({
+                        "workspaces": [
+                            {"path": str(project), "last_opened": index}
+                            for index, project in enumerate(projects)
+                        ]
+                    }),
+                    encoding="utf-8",
+                )
+                values = list_recent_workspaces(limit=None)
+
+        self.assertEqual(len(values), len(projects))
+
 
 if __name__ == "__main__":
     unittest.main()

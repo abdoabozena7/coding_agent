@@ -998,7 +998,7 @@ class TerminalUITests(unittest.TestCase):
         self.assertEqual(
             commands,
             [
-                "/ultra-plan", "/live", "/output", "/todo", "/show-diff", "/advanced-tracing", "/settings", "/access", "/pause",
+                "/chat", "/ultra-plan", "/live", "/todo", "/show-diff", "/advanced-tracing", "/settings", "/access", "/pause",
                 "/resume", "/stop", "/undo", "/help", "/quit",
             ],
         )

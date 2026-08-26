@@ -263,7 +263,7 @@ def test_explicit_browser_scenarios_are_bound_before_plan_applicability_review()
     assert verification_bound.modules[0].metadata["verification_only"] is True
 
 
-def test_master_plan_separates_preview_scenario_from_literal_html_target() -> None:
+def test_master_plan_normalizer_does_not_invent_preview_semantics() -> None:
     payload, actions = UltraOrchestrator._normalize_typed_payload(
         "master_plan",
         {
@@ -286,15 +286,14 @@ def test_master_plan_separates_preview_scenario_from_literal_html_target() -> No
     )
 
     module_payload = payload["modules"][0]
-    assert module_payload["verification"] == ["preview_html src/index.html"]
+    assert module_payload["verification"] == [
+        "preview_html src/index.html plus 7+5=12",
+        "preview_html src/index.html divide-by-zero check",
+    ]
     assert module_payload["write_paths"] == ["src/index.html"]
-    assert "Browser verification scenario: plus 7+5=12" in module_payload[
-        "acceptance_criteria"
-    ]
-    assert "Browser verification scenario: divide-by-zero check" in module_payload[
-        "acceptance_criteria"
-    ]
-    assert any("separated preview scenario prose" in item for item in actions)
+    assert module_payload["acceptance_criteria"] == ["Calculator works."]
+    assert "verification_scenarios" not in module_payload
+    assert not any("preview scenario" in item for item in actions)
 
 
 def test_browser_scenario_transport_normalizes_executor_aliases() -> None:
@@ -889,6 +888,123 @@ def prepared_engine(
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_empty_master_plan_recovers_from_accepted_single_html_foundation(self):
+        events = EventBus()
+        captured = []
+        events.subscribe(captured.append)
+
+        def handler(request: AgentRequest) -> AgentResponse:
+            response = standard_handler(request)
+            if request.phase == "goal_spec":
+                return replace(
+                    response,
+                    payload={
+                        "objective": "Create a playable Three.js road game in one HTML file.",
+                        "success_criteria": [
+                            "Opening the HTML file shows the playable game without console errors."
+                        ],
+                        "constraints": [
+                            "The entire game must reside in one .html file."
+                        ],
+                        "in_scope": ["Player control, obstacles, scoring, and detailed visuals."],
+                    },
+                )
+            if request.phase == "architecture":
+                return replace(
+                    response,
+                    payload={
+                        "summary": "A component-based single-file browser architecture.",
+                        "components": [
+                            {"name": "Renderer", "responsibility": "Render the scene."},
+                            {"name": "GameLogic", "responsibility": "Run gameplay."},
+                        ],
+                        "interfaces": [{"name": "IGameLoop"}],
+                        "invariants": ["No console errors."],
+                    },
+                )
+            if request.phase == "master_plan":
+                return replace(
+                    response,
+                    payload={"summary": "", "modules": []},
+                    summary="malformed master plan envelope",
+                )
+            return response
+
+        factory = FakeFactory(handler)
+        engine = UltraOrchestrator(
+            factory,
+            execution_class=ExecutionClass.LOCAL,
+            events=events,
+            config=UltraConfig(
+                min_top_modules=1,
+                max_top_modules=12,
+                provider_retries=1,
+            ),
+        )
+
+        plan = engine.prepare(
+            "Create a detailed Three.js road game in one HTML file.",
+            requested_effects=("write",),
+        )
+
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(len(plan.modules), 1)
+        self.assertEqual(plan.modules[0].write_paths, ("index.html",))
+        self.assertEqual(plan.modules[0].verification, ("preview_html index.html",))
+        self.assertTrue(plan.modules[0].metadata["deterministic_contract_recovery"])
+        self.assertEqual(
+            len([request for request in factory.requests if request.phase == "master_plan"]),
+            4,
+        )
+        recovery = next(
+            item
+            for item in captured
+            if item.kind == "ultra.master_plan_deterministically_recovered"
+        )
+        self.assertFalse(recovery.data["workspace_mutated"])
+        self.assertEqual(recovery.data["write_paths"], ["index.html"])
+
+    def test_deterministic_master_plan_does_not_guess_a_general_artifact_path(self):
+        goal = SimpleNamespace(
+            objective="Build the accepted service.",
+            success_criteria=("The service passes its contract.",),
+            constraints=("Preserve compatibility.",),
+            in_scope=("Service implementation.",),
+        )
+
+        self.assertEqual(
+            UltraOrchestrator._deterministic_foundation_paths(goal, "Build it", ()),
+            (),
+        )
+
+    def test_deterministic_path_priority_uses_explicit_then_pinned_entrypoint(self):
+        goal = SimpleNamespace(
+            objective="Update the accepted application.",
+            success_criteria=("The application passes its contract.",),
+            constraints=(),
+            in_scope=("Application implementation.",),
+        )
+
+        self.assertEqual(
+            UltraOrchestrator._deterministic_foundation_paths(
+                goal,
+                "Update src/app.js",
+                (),
+                ("src/main.js",),
+            ),
+            ("src/app.js",),
+        )
+        self.assertEqual(
+            UltraOrchestrator._deterministic_foundation_paths(
+                goal,
+                "Update the accepted application",
+                (),
+                ("src/main.js",),
+            ),
+            ("src/main.js",),
+        )
+
     def test_browser_scenario_repair_is_a_model_authored_micro_step(self):
         def handler(request: AgentRequest) -> AgentResponse:
             if request.phase == "browser_scenarios":
@@ -1078,7 +1194,11 @@ class SchedulerTests(unittest.TestCase):
         architecture_calls = [
             request for request in factory.requests if request.phase == "architecture"
         ]
-        self.assertEqual(len(architecture_calls), 4)
+        self.assertEqual(len(architecture_calls), 8)
+        self.assertEqual(
+            [request.task["candidate_index"] for request in architecture_calls],
+            [1, 1, 1, 1, 2, 2, 2, 2],
+        )
         self.assertFalse(
             architecture_calls[1].task["typed_return_repair"]["repeated_response"]
         )
@@ -1090,6 +1210,57 @@ class SchedulerTests(unittest.TestCase):
             architecture_calls[2].task["typed_return_repair"]["instruction"],
         )
         self.assertIsNone(engine.architecture)
+
+    def test_second_architecture_candidate_can_recover_after_first_exhausts(self):
+        events = EventBus()
+        captured = []
+        events.subscribe(captured.append)
+
+        def handler(request: AgentRequest) -> AgentResponse:
+            response = standard_handler(request)
+            if (
+                request.phase == "architecture"
+                and int(request.task.get("candidate_index") or 0) == 1
+            ):
+                return AgentResponse(
+                    payload={"summary": "", "components": []},
+                    summary="malformed first architecture candidate",
+                    provider="fake",
+                    model="scripted",
+                )
+            return response
+
+        factory = FakeFactory(handler)
+        engine = UltraOrchestrator(
+            factory,
+            execution_class=ExecutionClass.LOCAL,
+            events=events,
+            config=UltraConfig(
+                min_top_modules=1,
+                max_top_modules=12,
+                provider_retries=1,
+            ),
+        )
+
+        plan = engine.prepare("Build a polished Three.js browser game")
+
+        self.assertIsNotNone(plan)
+        self.assertIsNotNone(engine.architecture)
+        architecture_calls = [
+            request for request in factory.requests if request.phase == "architecture"
+        ]
+        self.assertEqual(len(architecture_calls), 5)
+        self.assertEqual(
+            [request.task["candidate_index"] for request in architecture_calls],
+            [1, 1, 1, 1, 2],
+        )
+        self.assertTrue(
+            any(
+                event.kind == "ultra.architecture_candidate_abstained"
+                and event.data.get("candidate_index") == 1
+                for event in captured
+            )
+        )
 
     def test_cross_run_lessons_are_injected_into_foundation_planning(self):
         state = ProjectMemoryState()

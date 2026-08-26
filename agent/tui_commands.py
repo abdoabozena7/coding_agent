@@ -34,9 +34,9 @@ class CommandAvailability:
 
 
 COMMAND_SPECS: tuple[CommandSpec, ...] = (
-    CommandSpec("/ultra-plan", "open the explicit Ultra Plan workspace", "Workspace", live_safe=True),
+    CommandSpec("/chat", "open the complete Codex-style Web workspace", "Workspace", live_safe=True),
+    CommandSpec("/ultra-plan", "show the explicit plan in this terminal", "Workspace", live_safe=True),
     CommandSpec("/live", "open the simple read-only Live workspace", "Workspace", live_safe=True),
-    CommandSpec("/output", "open the latest finished task result", "Workspace", live_safe=True),
     CommandSpec("/todo", "inspect the goal, tasks, checklists, and verification evidence", "Workspace", live_safe=True),
     CommandSpec(
         "/show-diff",
@@ -88,11 +88,11 @@ COMMAND_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = tuple(
 
 _DESCRIPTIONS = dict(ALL_SLASH_COMMANDS)
 _CONTEXT_COMMANDS: dict[str, tuple[str, ...]] = {
-    "idle": ("/ultra-plan", "/todo", "/live", "/output", "/show-diff", "/advanced-tracing", "/access", "/settings", "/help", "/quit"),
-    "paused": ("/todo", "/resume", "/stop", "/show-diff", "/advanced-tracing", "/live", "/output", "/access", "/settings", "/help", "/quit"),
-    "completed": ("/output", "/todo", "/show-diff", "/live", "/advanced-tracing", "/undo", "/access", "/settings", "/help", "/quit"),
+    "idle": ("/chat", "/ultra-plan", "/todo", "/live", "/show-diff", "/advanced-tracing", "/access", "/settings", "/help", "/quit"),
+    "paused": ("/chat", "/todo", "/resume", "/stop", "/show-diff", "/advanced-tracing", "/live", "/access", "/settings", "/help", "/quit"),
+    "completed": ("/chat", "/todo", "/show-diff", "/live", "/advanced-tracing", "/undo", "/access", "/settings", "/help", "/quit"),
 }
-_ACTIVE = ("/todo", "/pause", "/stop", "/live", "/output", "/show-diff", "/advanced-tracing", "/access", "/settings", "/help", "/quit")
+_ACTIVE = ("/chat", "/todo", "/pause", "/stop", "/live", "/show-diff", "/advanced-tracing", "/access", "/settings", "/help", "/quit")
 
 
 def contextual_commands(status: str) -> tuple[tuple[str, str], ...]:

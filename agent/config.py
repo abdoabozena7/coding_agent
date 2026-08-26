@@ -105,14 +105,14 @@ class RuntimeConfig:
     activity_heartbeat_seconds: int = 5
     cloud_idle_timeout_seconds: int = 180
     provider_call_timeout_seconds: int = 900
-    provider_failure_limit: int = 3
+    provider_failure_limit: int = 2
     repeated_action_limit: int = 2
     no_action_limit: int = 3
     stalled_slice_limit: int = 3
     conversation_chars: int = 120_000
     retry_base_ms: int = 250
-    goal_retry_base_ms: int = 1_000
-    goal_retry_max_ms: int = 30_000
+    goal_retry_base_ms: int = 5_000
+    goal_retry_max_ms: int = 300_000
     ultra_cloud_concurrency: int = 4
     ultra_local_concurrency: int = 1
     ultra_max_depth: int = 8
@@ -138,14 +138,14 @@ class RuntimeConfig:
             activity_heartbeat_seconds=_env_int("AGENT_HEARTBEAT_SECONDS", 5, 1, 60),
             cloud_idle_timeout_seconds=_env_int("AGENT_CLOUD_IDLE_TIMEOUT_SECONDS", 180, 30, 900),
             provider_call_timeout_seconds=_env_int("AGENT_PROVIDER_CALL_TIMEOUT_SECONDS", 900, 60, 3_600),
-            provider_failure_limit=_env_int("AGENT_PROVIDER_FAILURE_LIMIT", 3, 1, 20),
+            provider_failure_limit=_env_int("AGENT_PROVIDER_FAILURE_LIMIT", 2, 1, 20),
             repeated_action_limit=_env_int("AGENT_REPEAT_LIMIT", 2, 1, 10),
             no_action_limit=_env_int("AGENT_NO_ACTION_LIMIT", 3, 1, 20),
             stalled_slice_limit=_env_int("AGENT_STALLED_SLICE_LIMIT", 3, 1, 20),
             conversation_chars=_env_int("AGENT_CONTEXT_CHARS", 120_000, 20_000, 2_000_000),
             retry_base_ms=_env_int("AGENT_RETRY_BASE_MS", 250, 0, 30_000),
-            goal_retry_base_ms=_env_int("AGENT_GOAL_RETRY_BASE_MS", 1_000, 0, 60_000),
-            goal_retry_max_ms=_env_int("AGENT_GOAL_RETRY_MAX_MS", 30_000, 0, 60_000),
+            goal_retry_base_ms=_env_int("AGENT_GOAL_RETRY_BASE_MS", 5_000, 0, 300_000),
+            goal_retry_max_ms=_env_int("AGENT_GOAL_RETRY_MAX_MS", 300_000, 0, 300_000),
             ultra_cloud_concurrency=_env_int("AGENT_ULTRA_CLOUD_CONCURRENCY", 4, 1, 8),
             ultra_local_concurrency=_env_int("AGENT_ULTRA_LOCAL_CONCURRENCY", 1, 1, 8),
             ultra_max_depth=_env_int("AGENT_ULTRA_MAX_DEPTH", 8, 1, 12),
@@ -182,8 +182,8 @@ RUNTIME_SETTING_BOUNDS: dict[str, tuple[int, int]] = {
     "stalled_slice_limit": (1, 20),
     "conversation_chars": (20_000, 2_000_000),
     "retry_base_ms": (0, 30_000),
-    "goal_retry_base_ms": (0, 60_000),
-    "goal_retry_max_ms": (0, 60_000),
+    "goal_retry_base_ms": (0, 300_000),
+    "goal_retry_max_ms": (0, 300_000),
     "ultra_cloud_concurrency": (1, 8),
     "ultra_local_concurrency": (1, 8),
     "ultra_max_depth": (1, 12),

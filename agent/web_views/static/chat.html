@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#171717">
+  <title>GA3BAD Chat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23d99a2b'/%3E%3Cpath d='M9 9h14v3H12v8h8v-3h-4v-3h7v9H9z' fill='%2323190a'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/chat.css">
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="i-logo" viewBox="0 0 24 24"><path d="M12 2.7 19.9 7v10L12 21.3 4.1 17V7L12 2.7Z"/><path d="m8.2 9.2 3.8-2.1 3.8 2.1v4.4L12 15.7l-3.8-2.1V9.2Z"/></symbol>
+    <symbol id="i-compose" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5h7l2-2h9v14H3Z"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 4v16"/></symbol>
+    <symbol id="i-output" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m5.5 17 4.2-4.2 3.2 3.1 2.2-2.2 3.4 3.3"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m4 4 17 8-17 8 3-8Z"/><path d="M7 12h14"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><rect x="2.8" y="4" width="18.4" height="16" rx="3"/><path d="m9 9-3 3 3 3M15 9l3 3-3 3M13.5 7.5l-3 9"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M5 3.5h9l4 4V13M14 3.5v4h4"/><path d="m13 18 6.2-6.2a1.4 1.4 0 0 1 2 2L15 20l-3 .8Z"/><path d="M9 20.5H5v-17"/></symbol>
+    <symbol id="i-handoff" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="17" r="2.5"/><path d="M8.5 7h4a4 4 0 0 1 4 4v1M13.5 9.5 16 12l2.5-2.5"/></symbol>
+    <symbol id="i-plan" viewBox="0 0 24 24"><path d="M7 4h13M7 12h13M7 20h13"/><circle cx="3.5" cy="4" r="1"/><circle cx="3.5" cy="12" r="1"/><path d="m2.5 19.5.8.8 1.6-1.8"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 4.5A3.5 3.5 0 0 1 7.5 8H20v12H7.5A3.5 3.5 0 0 0 4 16.5Z"/><path d="M4 4.5v12"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 2.8h8l4 4V21H6Z"/><path d="M14 3v4h4M9 12h6M9 16h5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.7L16.5 9"/></symbol>
+    <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/></symbol>
+    <symbol id="i-working" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2.8 20h18.4Z"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 20 6v6c0 4.7-3.2 7.6-8 9-4.8-1.4-8-4.3-8-9V6Z"/><path d="m8.5 12 2.2 2.2 4.8-5"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M4 9a12 12 0 0 1 16 0M7 12a7.5 7.5 0 0 1 10 0M10 15a3 3 0 0 1 4 0M12 19h.01"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><circle cx="17" cy="8" r="2"/><path d="M3 20a6 6 0 0 1 12 0M15 14a5 5 0 0 1 6 5"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.2 4.2L17 9l-3.8 1.8L12 15l-1.2-4.2L7 9l3.8-1.8ZM18.5 15l.7 2.3 2.3.7-2.3.7-.7 2.3-.7-2.3-2.3-.7 2.3-.7Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M19 14v5H5V5h5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 15.2A8.5 8.5 0 0 1 8.8 4 8.5 8.5 0 1 0 20 15.2Z"/></symbol>
+    <symbol id="i-trace" viewBox="0 0 24 24"><path d="M4 18V8M10 18V4M16 18v-7M22 18H2"/><circle cx="4" cy="8" r="1.5"/><circle cx="10" cy="4" r="1.5"/><circle cx="16" cy="11" r="1.5"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#composerInput">Skip to message</a>
+  <div id="app" class="chat-app" aria-busy="true">
+    <section id="projectGate" class="project-gate" aria-labelledby="projectGateTitle" hidden>
+      <header class="project-gate-header">
+        <div class="project-gate-brand" aria-hidden="true"><svg><use href="#i-logo"></use></svg></div>
+        <div class="setup-progress" aria-label="Workspace setup progress">
+          <span id="setupStepLabel">1 / 5</span>
+          <div id="setupProgressDots" class="setup-progress-dots" aria-hidden="true"></div>
+        </div>
+      </header>
+      <div id="projectGateCopy" class="project-gate-copy">
+        <span id="projectGateEyebrow">PROJECT</span>
+        <h1 id="projectGateTitle">Choose the project.</h1>
+        <p id="projectGateDescription">Nothing can run until the workspace is explicit.</p>
+      </div>
+      <div id="setupChoices" class="setup-choices" role="group"></div>
+      <footer class="setup-footer">
+        <button id="setupBack" class="setup-back" type="button">Back</button>
+        <button id="setupNext" class="setup-next" type="button" disabled>Continue</button>
+      </footer>
+      <p id="projectGateNote" class="project-gate-note">Previous prompts remain saved but will not be opened.</p>
+    </section>
+
+    <aside id="sidebar" class="sidebar" aria-label="Project navigation">
+      <div class="rail-top">
+        <button class="brand-button" id="brandButton" type="button" aria-label="GA3BAD Chat home">
+          <svg aria-hidden="true"><use href="#i-logo"></use></svg>
+        </button>
+        <button class="icon-button rail-collapse" id="collapseSidebar" type="button" aria-label="Collapse sidebar">
+          <svg aria-hidden="true"><use href="#i-panel"></use></svg>
+        </button>
+      </div>
+      <div class="new-task-anchor">
+        <button class="new-task" id="newTask" type="button" aria-haspopup="menu" aria-controls="newChatMenu" aria-expanded="false">
+          <svg aria-hidden="true"><use href="#i-compose"></use></svg><span>New chat</span><kbd>Ctrl N</kbd>
+        </button>
+        <div id="newChatMenu" class="new-chat-menu" role="menu" aria-label="Start work" hidden>
+          <button id="newChatCurrent" type="button" role="menuitem">
+            <svg aria-hidden="true"><use href="#i-compose"></use></svg>
+            <span><strong>New chat</strong><small id="newChatCurrentName">In the current project</small></span>
+          </button>
+          <button id="openProjectFolder" type="button" role="menuitem">
+            <svg aria-hidden="true"><use href="#i-folder"></use></svg>
+            <span><strong>Open project folder</strong><small>Choose or create a folder; it stays in Projects</small></span>
+          </button>
+          <p id="newChatCurrentPath"></p>
+        </div>
+      </div>
+      <section class="project-browser" aria-labelledby="projectBrowserTitle">
+        <div class="rail-heading"><h2 id="projectBrowserTitle">Projects</h2><span id="projectCount">0</span></div>
+        <div id="projectTree" class="project-tree"></div>
+      </section>
+      <div class="rail-bottom">
+        <button id="agentDock" class="agent-dock" type="button" aria-controls="architectureDock" hidden>
+          <span id="agentStack" class="agent-stack" aria-hidden="true"></span>
+          <span><strong>Workers</strong><small id="agentDockStatus">Core ready</small></span>
+          <svg aria-hidden="true"><use href="#i-chevron"></use></svg>
+        </button>
+        <button id="settingsButton" class="rail-setting" type="button"><svg aria-hidden="true"><use href="#i-settings"></use></svg><span>Project settings</span></button>
+      </div>
+    </aside>
+
+    <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
+
+    <main class="chat-workspace">
+      <header class="chat-header">
+        <div class="header-leading">
+          <button class="icon-button mobile-menu" id="mobileMenu" type="button" aria-label="Open sidebar"><svg aria-hidden="true"><use href="#i-menu"></use></svg></button>
+          <div class="project-title">
+            <svg aria-hidden="true"><use href="#i-folder"></use></svg>
+            <span class="project-scope">Project</span>
+            <strong id="projectName">Project</strong>
+            <span id="viewLabel" class="view-label" hidden></span>
+            <span id="headerStatus" class="header-status"><i></i>Connecting</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="themeButton" class="icon-button" type="button" aria-label="Use light theme" title="Use light theme"><svg aria-hidden="true"><use href="#i-sun"></use></svg></button>
+          <button id="focusOutput" class="icon-button" type="button" aria-label="Toggle environment" aria-controls="outputsPanel" aria-expanded="false"><svg aria-hidden="true"><use href="#i-output"></use></svg></button>
+        </div>
+      </header>
+
+      <div id="orchestrationBackdrop" class="orchestration-backdrop" aria-hidden="true"></div>
+
+      <div id="conversationScroll" class="conversation-scroll">
+        <section id="emptyState" class="empty-state" hidden>
+          <div class="empty-mark"><svg aria-hidden="true"><use href="#i-logo"></use></svg></div>
+          <h1>What should we work on?</h1>
+          <p>Ask a question, inspect this project, or describe a change. Chat chooses the right workflow and keeps every checkpoint here.</p>
+          <div class="prompt-suggestions">
+            <button type="button" data-prompt="Inspect this project and explain its architecture."><svg aria-hidden="true"><use href="#i-search"></use></svg><span>Explain this codebase</span></button>
+            <button type="button" data-prompt="Find the most important issue in this project and propose a fix."><svg aria-hidden="true"><use href="#i-alert"></use></svg><span>Find an issue</span></button>
+            <button type="button" data-prompt="Run the relevant tests and summarize any failures."><svg aria-hidden="true"><use href="#i-check"></use></svg><span>Check the project</span></button>
+          </div>
+        </section>
+        <section id="thread" class="thread" aria-live="polite" aria-label="Conversation"></section>
+        <div id="threadEnd" aria-hidden="true"></div>
+      </div>
+
+      <section id="workspaceSurface" class="workspace-surface" aria-label="Workspace detail" hidden>
+        <div class="workspace-surface-loading" id="workspaceSurfaceLoading" role="status"><span class="send-loader" aria-hidden="true"></span><span>Opening the saved workspace…</span></div>
+        <div id="nativeWorkspace" class="native-workspace" tabindex="-1"></div>
+      </section>
+
+      <div class="composer-zone">
+        <div id="questionPrompt" class="question-prompt" hidden></div>
+        <form id="composer" class="composer">
+          <label class="sr-only" for="composerInput">Message GA3BAD</label>
+          <input id="imageInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple>
+          <div id="attachmentTray" class="attachment-tray" hidden aria-label="Images ready to send"></div>
+          <textarea id="composerInput" rows="1" maxlength="20000" placeholder="Do anything" autocomplete="off"></textarea>
+          <div class="composer-controls">
+            <div class="composer-left">
+              <button id="composerPlus" class="composer-icon" type="button" aria-label="Open workspace actions" aria-expanded="false"><svg aria-hidden="true"><use href="#i-plus"></use></svg></button>
+              <button id="accessButton" class="access-button" type="button"><svg aria-hidden="true"><use href="#i-shield"></use></svg><span id="accessLabel">Normal access</span></button>
+            </div>
+            <div class="composer-right">
+              <button id="attachButton" class="composer-icon" type="button" aria-label="Attach images" title="Attach images"><svg aria-hidden="true"><use href="#i-image"></use></svg></button>
+              <button id="rtlButton" class="rtl-button" type="button" aria-pressed="false" title="Use right-to-left text">RTL</button>
+              <button id="modelButton" class="model-button" type="button"><span id="modelName">Model</span><svg aria-hidden="true"><use href="#i-chevron"></use></svg></button>
+              <button id="micButton" class="composer-icon" type="button" aria-label="Dictate message"><svg aria-hidden="true"><use href="#i-mic"></use></svg></button>
+              <button id="sendButton" class="send-button" type="submit" aria-label="Send message"><svg aria-hidden="true"><use href="#i-send"></use></svg></button>
+            </div>
+          </div>
+          <div id="composerMenu" class="composer-menu" hidden>
+            <a id="menuPlan" href="#" data-workspace-view="plan"><svg aria-hidden="true"><use href="#i-file"></use></svg><span><strong>Open plan</strong><small>Review the current execution plan</small></span></a>
+            <a id="menuTrace" href="#" data-workspace-view="advanced-tracing"><svg aria-hidden="true"><use href="#i-trace"></use></svg><span><strong>Advanced tracing</strong><small>Inspect recorded execution evidence</small></span></a>
+          </div>
+        </form>
+        <div id="todoDock" class="todo-dock" hidden>
+          <section id="todoPopover" class="todo-popover" aria-label="Task progress">
+            <ol id="todoItems" class="todo-items"></ol>
+          </section>
+          <button id="todoTrigger" class="todo-trigger" type="button" aria-expanded="true" aria-controls="todoPopover">
+            <span class="todo-trigger-ring" aria-hidden="true"></span>
+            <span id="todoLabel">Step 1 / 1</span>
+          </button>
+        </div>
+        <div id="architectureWrap" class="architecture-wrap" hidden>
+          <section id="architectureDock" class="architecture-dock" tabindex="0" aria-label="Workers" aria-expanded="false">
+            <div class="architecture-counter"><span id="architectureHiddenCount">+2</span><svg><use href="#i-chevron"></use></svg></div>
+
+            <header class="architecture-header">
+              <span class="architecture-header-spacer"></span>
+              <div><strong>Workers</strong><span id="architectureSubtitle">Active task roles and services</span></div>
+              <button id="closeArchitecture" class="architecture-close" type="button" aria-label="Collapse workers"><svg><use href="#i-close"></use></svg></button>
+            </header>
+            <div class="architecture-divider"></div>
+            <div id="architectureStages" class="architecture-stages"></div>
+
+            <button id="architectureFooter" class="architecture-footer" type="button" disabled>Select a worker</button>
+            <p class="architecture-helper">Guidance stays inside the active task.</p>
+
+            <div id="architecturePopupBackdrop" class="architecture-popup-backdrop"></div>
+            <section id="architecturePopup" class="architecture-popup" aria-label="Worker details">
+              <header class="architecture-popup-header">
+                <span id="architecturePopupIcon" class="architecture-popup-icon"></span>
+                <div><strong id="architecturePopupTitle"></strong><span id="architecturePopupSummary"></span></div>
+                <button id="closeArchitecturePopup" class="architecture-close" type="button" aria-label="Close worker details"><svg><use href="#i-close"></use></svg></button>
+              </header>
+              <div id="architectureItems" class="architecture-items"></div>
+              <form id="architectureCommand" class="architecture-command" hidden>
+                <span id="architectureCommandIcon" class="architecture-command-icon"></span>
+                <input id="architectureCommandInput" type="text" autocomplete="off" maxlength="2000">
+                <button id="architectureCommandSend" type="submit" aria-label="Add guidance"><svg><use href="#i-send"></use></svg></button>
+              </form>
+            </section>
+          </section>
+        </div>
+        <p class="composer-note">Enter to send · Shift+Enter for a new line</p>
+      </div>
+    </main>
+
+    <div id="environmentBackdrop" class="environment-backdrop" aria-hidden="true"></div>
+    <aside id="outputsPanel" class="outputs-panel" aria-label="Environment" hidden>
+      <header>
+        <span>Environment</span>
+        <button id="outputCreate" class="icon-button" type="button" aria-label="Create a file or site"><svg aria-hidden="true"><use href="#i-plus"></use></svg></button>
+      </header>
+      <div id="outputsBody" class="outputs-body"></div>
+    </aside>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop" hidden></div>
+  <section id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" hidden>
+    <header><div><span id="modalEyebrow">CHAT</span><h2 id="modalTitle">Details</h2></div><button id="modalClose" class="icon-button" type="button" aria-label="Close"><svg aria-hidden="true"><use href="#i-close"></use></svg></button></header>
+    <div id="modalBody" class="modal-body"></div>
+  </section>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="announce" class="sr-only" aria-live="polite"></div>
+  <script src="/assets/chat-workspaces.js" defer></script>
+  <script src="/assets/chat.js" defer></script>
+</body>
+</html>

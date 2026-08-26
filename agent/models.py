@@ -196,6 +196,7 @@ _GOAL_TRANSITIONS: Mapping[GoalStatus, frozenset[GoalStatus]] = {
     ),
     GoalStatus.RECOVERING: frozenset(
         {
+            GoalStatus.DISCOVERING,
             GoalStatus.RUNNING,
             GoalStatus.REVISING,
             GoalStatus.VERIFYING,

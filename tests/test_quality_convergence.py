@@ -23,15 +23,53 @@ from agent.evaluation import (
 from agent.local_provider import (ModelCapabilityProfile, OllamaRequestCompiler, ProviderFailureKind,
     ProviderRequestError, extract_action_proposal, extract_first_json_object, normalize_action_proposal,
     repair_structured_json_object)
+from agent.config import RuntimeConfig
+from agent.events import EventBus
 from agent.providers.ollama_provider import OllamaProvider
 from agent.reasoning import evaluate_reasoning_artifact, reasoning_debate_protocol_for
 from agent.repository_index import HashingEmbeddingProvider, OllamaEmbeddingProvider, RepositoryIndex
+from agent.runtime import AgentRuntime
 from agent.run_context import RunContextV1
 from agent.store import StateStore
+from agent.testing import ScriptedProvider
 from agent.workflow import SessionMode
 
 
 class QualityConvergenceTests(unittest.TestCase):
+    def test_empty_workspace_skips_repository_index_warmup_and_records_the_fact(self):
+        with tempfile.TemporaryDirectory() as root:
+            workspace = Path(root)
+            index = RepositoryIndex(
+                workspace,
+                embedding_provider=HashingEmbeddingProvider(),
+            )
+            self.assertFalse(index.has_indexable_files())
+
+            store = StateStore(workspace)
+            events = EventBus()
+            seen = []
+            events.subscribe(seen.append)
+            with patch("agent.runtime.RepositoryIndex.update_all") as warmup:
+                runtime = AgentRuntime(
+                    ScriptedProvider([]),
+                    store,
+                    workspace,
+                    events=events,
+                    config=RuntimeConfig(repository_index_warmup_files=200),
+                )
+            try:
+                runtime._intake_repository_facts("run this project")
+                warmup.assert_not_called()
+                messages = [str(item.message) for item in seen]
+                self.assertIn(
+                    "Empty project confirmed · source indexing skipped",
+                    messages,
+                )
+                self.assertFalse(any("Scanning project files" in item for item in messages))
+            finally:
+                runtime.close()
+                store.close()
+
     def test_repository_warmup_prunes_dependencies_and_generated_builds_before_descent(self):
         with tempfile.TemporaryDirectory() as root:
             workspace = Path(root)

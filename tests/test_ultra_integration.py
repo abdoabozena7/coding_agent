@@ -736,10 +736,12 @@ def test_final_evidence_missing_boolean_uses_only_authoritative_operational_gate
             },
         },
     )
-    assert normalized["success"]
-    assert normalized["passed"]
-    assert normalized["evaluator_capability"] == "harness_operational_evidence"
-    assert any("authoritative artifact hashes" in item for item in actions)
+    assert "success" not in normalized
+    assert "passed" not in normalized
+    assert "evaluator_capability" not in normalized
+    assert actions == ()
+    with pytest.raises(AgentProtocolError, match="must be boolean"):
+        UltraOrchestrator._validate_typed_response("final_evidence", normalized)
 
     rejected, _ = UltraOrchestrator._normalize_typed_payload(
         "final_evidence",
@@ -1667,18 +1669,21 @@ class UltraIntegrationTests(unittest.TestCase):
             },
             {"contract": {"metadata": {}}},
         )
-        self.assertTrue(normalized["passed"])
-        self.assertTrue(any("finding-free typed evidence" in item for item in actions))
+        self.assertNotIn("passed", normalized)
+        self.assertEqual(actions, ())
+        with self.assertRaisesRegex(AgentProtocolError, "passed must be boolean"):
+            UltraOrchestrator._validate_typed_response("review", normalized)
 
         abstained, abstention_actions = UltraOrchestrator._normalize_typed_payload(
             "review",
             {"findings": [], "issues": [], "evidence": []},
             {"contract": {"metadata": {}}},
         )
-        self.assertTrue(abstained["passed"])
-        self.assertTrue(abstained["abstained"])
-        self.assertTrue(any("reviewer abstained" in item for item in abstention_actions))
-        UltraOrchestrator._validate_typed_response("review", abstained)
+        self.assertNotIn("passed", abstained)
+        self.assertNotIn("abstained", abstained)
+        self.assertEqual(abstention_actions, ())
+        with self.assertRaisesRegex(AgentProtocolError, "passed must be boolean"):
+            UltraOrchestrator._validate_typed_response("review", abstained)
 
         missing_test_verdict, _ = UltraOrchestrator._normalize_typed_payload(
             "test",
@@ -1695,15 +1700,17 @@ class UltraIntegrationTests(unittest.TestCase):
             {"passed": None, "findings": [], "issues": []},
             {"publish_component_package": True},
         )
-        self.assertTrue(normalized["success"])
-        self.assertTrue(normalized["passed"])
-        self.assertTrue(normalized["abstained"])
-        self.assertTrue(any("publisher abstained" in item for item in actions))
-        self.assertTrue(
+        self.assertNotIn("success", normalized)
+        self.assertIsNone(normalized["passed"])
+        self.assertNotIn("abstained", normalized)
+        self.assertEqual(actions, ())
+        self.assertFalse(
             UltraOrchestrator._passed(
                 AgentResponse(payload=normalized, summary="publisher abstained")
             )
         )
+        with self.assertRaisesRegex(AgentProtocolError, "must be boolean"):
+            UltraOrchestrator._validate_typed_response("integrate", normalized)
 
         blocked, blocked_actions = UltraOrchestrator._normalize_typed_payload(
             "integrate",
@@ -2243,6 +2250,82 @@ class UltraIntegrationTests(unittest.TestCase):
             )
             agent = factory.create(AgentRole.CODER, run_id="run", node_id="node")
         self.assertEqual(agent.provider.reasoning_effort, "low")
+
+    def test_failed_visual_evaluation_is_not_retried_in_same_stage(self):
+        class VisualThenPlanProvider:
+            reasoning_effort = "medium"
+
+            def __init__(self) -> None:
+                self.calls = 0
+                self.systems: list[str] = []
+
+            def call(self, conversation, tools, system, **_kwargs):
+                del conversation, tools
+                self.calls += 1
+                self.systems.append(system)
+                if self.calls == 1:
+                    return AssistantTurn(
+                        text=json.dumps(
+                            {
+                                "name": "inspect_images",
+                                "args": {
+                                    "paths": ["preview.png"],
+                                    "purpose": "Inspect the current preview",
+                                    "criteria": "Check visual quality",
+                                },
+                            }
+                        )
+                    )
+                return AssistantTurn(
+                    text=json.dumps(
+                        {
+                            "payload": {
+                                "steps": ["Update the approved target"],
+                                "research_required": False,
+                            },
+                            "summary": "Mini plan complete",
+                            "reasoning_summary": "Used repository evidence after vision failed.",
+                            "insights": [],
+                        }
+                    )
+                )
+
+        provider = VisualThenPlanProvider()
+        events = EventBus()
+        captured = []
+        events.subscribe(captured.append)
+        agent = WorkspaceUltraAgent(
+            provider,
+            role=AgentRole.PLANNER,
+            provider_name="ollama",
+            model="offline",
+            executor=lambda _call, _request: "Error: malformed visual response",
+            events=events,
+            max_steps=4,
+        )
+
+        response = agent.execute(
+            AgentRequest(
+                run_id="run",
+                role=AgentRole.PLANNER,
+                phase="mini_plan",
+                system_prompt="Create the bounded mini plan.",
+                context={},
+                task={},
+                node_id="M001",
+            )
+        )
+
+        self.assertEqual(response.payload["steps"], ["Update the approved target"])
+        self.assertEqual(provider.calls, 2)
+        self.assertIn("inspect_images", provider.systems[0])
+        self.assertNotIn("inspect_images", provider.systems[1])
+        self.assertTrue(
+            any(
+                item.kind == "ultra.visual_retry_suppressed"
+                for item in captured
+            )
+        )
 
     def test_ultra_retries_one_internal_unused_token_before_implementation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3809,16 +3892,9 @@ class UltraIntegrationTests(unittest.TestCase):
 
         self.assertEqual(
             payload["modules"][0]["write_paths"],
-            ["src/calculator.js", "package.json", "index.html"],
+            ["src/calculator.js"],
         )
-        self.assertIn(
-            "master_plan bound package.json prerequisite to its package verification module",
-            actions,
-        )
-        self.assertIn(
-            "master_plan bound literal preview target index.html to its verification module",
-            actions,
-        )
+        self.assertEqual(actions, ())
 
     def test_ultra_does_not_create_browser_qa_module_from_goal_text(self):
         payload, _ = UltraOrchestrator._normalize_typed_payload(

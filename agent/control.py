@@ -85,6 +85,67 @@ def _fn(name: str, description: str, parameters: dict[str, Any]) -> dict[str, An
     return {"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}
 
 
+BEGIN_STEP = _fn(
+    "begin_step",
+    (
+        "Announce one bounded public reasoning step before using workspace tools or "
+        "delegating. Return concise intent and evidence expectations, never hidden "
+        "chain-of-thought. A step may contain at most three tightly coupled actions."
+    ),
+    {
+        "type": "object",
+        "properties": {
+            "intent": {"type": "string", "minLength": 3, "maxLength": 1_000},
+            "basis": {"type": "string", "minLength": 3, "maxLength": 2_000},
+            "expected_evidence": {"type": "string", "minLength": 3, "maxLength": 2_000},
+            "verification_strategy": {"type": "string", "minLength": 3, "maxLength": 2_000},
+            "execution_mode": {
+                "type": "string",
+                "enum": ["direct", "delegate", "review"],
+            },
+            "target": {"type": "string", "maxLength": 500},
+        },
+        "required": [
+            "intent", "basis", "expected_evidence", "verification_strategy",
+            "execution_mode", "target",
+        ],
+        "additionalProperties": False,
+    },
+)
+
+
+ASSESS_STEP = _fn(
+    "assess_step",
+    (
+        "Close the actor's current public reasoning step after inspecting its actual "
+        "tool/worker evidence. Mutations require a fresh independent verification receipt; "
+        "confidence or tool success alone is not evidence."
+    ),
+    {
+        "type": "object",
+        "properties": {
+            "cycle_id": {"type": "string", "minLength": 8, "maxLength": 128},
+            "observed_result": {"type": "string", "minLength": 3, "maxLength": 8_000},
+            "evidence_refs": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 40,
+                "items": {"type": "string", "minLength": 1, "maxLength": 500},
+            },
+            "verdict": {
+                "type": "string",
+                "enum": ["confirmed", "partial", "failed"],
+            },
+            "next_decision": {"type": "string", "minLength": 3, "maxLength": 2_000},
+        },
+        "required": [
+            "cycle_id", "observed_result", "evidence_refs", "verdict", "next_decision",
+        ],
+        "additionalProperties": False,
+    },
+)
+
+
 TASK_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -677,11 +738,11 @@ SUBMIT_REVIEW = _fn(
 )
 
 
-PLANNER_SCHEMAS = [PROPOSE_SEMANTIC_GOAL, PROPOSE_PLAN, REQUEST_PLAN_INPUT]
-PLAN_REVIEWER_SCHEMAS = [SUBMIT_PLAN_REVIEW]
-COORDINATOR_SCHEMAS = [UPDATE_TASK, PROPOSE_PLAN_CHANGE, DELEGATE_TASK, INSPECT_TASK, RECORD_MEMORY, REQUEST_USER, FINISH_GOAL]
-WORKER_SCHEMAS = [RETURN_WORK]
-REVIEWER_SCHEMAS = [INSPECT_TASK, SUBMIT_REVIEW]
+PLANNER_SCHEMAS = [BEGIN_STEP, ASSESS_STEP, PROPOSE_SEMANTIC_GOAL, PROPOSE_PLAN, REQUEST_PLAN_INPUT]
+PLAN_REVIEWER_SCHEMAS = [BEGIN_STEP, ASSESS_STEP, SUBMIT_PLAN_REVIEW]
+COORDINATOR_SCHEMAS = [BEGIN_STEP, ASSESS_STEP, UPDATE_TASK, PROPOSE_PLAN_CHANGE, DELEGATE_TASK, INSPECT_TASK, RECORD_MEMORY, REQUEST_USER, FINISH_GOAL]
+WORKER_SCHEMAS = [BEGIN_STEP, ASSESS_STEP, RETURN_WORK]
+REVIEWER_SCHEMAS = [BEGIN_STEP, ASSESS_STEP, INSPECT_TASK, SUBMIT_REVIEW]
 CONTROL_SCHEMAS = PLANNER_SCHEMAS + PLAN_REVIEWER_SCHEMAS + COORDINATOR_SCHEMAS + WORKER_SCHEMAS + REVIEWER_SCHEMAS
 CONTROL_NAMES = {schema["function"]["name"] for schema in CONTROL_SCHEMAS}
 _BY_NAME = {schema["function"]["name"]: schema for schema in CONTROL_SCHEMAS}

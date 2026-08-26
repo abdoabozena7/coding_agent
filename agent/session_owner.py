@@ -1,9 +1,10 @@
-"""Process ownership for one durable workspace session.
+"""Process ownership for one durable workspace.
 
-The CLI is intentionally restartable, but two launchers must never control the
-same session at the same time.  SQLite protects individual writes; this small
-OS-backed lease protects the larger invariant that only one runtime owns the
-session's provider, terminal loop, and loopback Web server.
+The CLI is intentionally restartable, but two launchers must never control
+different sessions in the same workspace at the same time. SQLite protects
+individual writes; this small OS-backed lease protects the larger invariant
+that only one runtime owns the workspace provider, terminal loop, background
+workers, and loopback Web server.
 
 The lock is held by an open file descriptor, so the operating system releases
 it when a process exits unexpectedly.  A sidecar JSON file is only a discover-
@@ -133,8 +134,15 @@ class SessionOwnerLease:
             state_dir.resolve(strict=True).relative_to(workspace)
         except (OSError, ValueError) as exc:
             raise RuntimeError("session owner state directory escapes the workspace") from exc
-        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:20]
-        stem = f"session-{digest}.owner"
+        # Ownership is workspace-wide.  Keeping the session id in the owner
+        # metadata still lets a second launcher attach to the correct Web URL,
+        # but it must not select a different lock file merely by choosing a
+        # fresh session id.  That old behavior admitted two model/tool loops
+        # against one checkout and made the newer UI display a stream owned by
+        # the older terminal.
+        del session_id
+        digest = hashlib.sha256(str(workspace).casefold().encode("utf-8")).hexdigest()[:20]
+        stem = f"workspace-{digest}.owner"
         return state_dir / f"{stem}.lock", state_dir / f"{stem}.json"
 
     @staticmethod

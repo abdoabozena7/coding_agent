@@ -4129,6 +4129,42 @@ class WorkspaceUltraAgent:
                         }
                     )
                     if (
+                        effective_call.name == "inspect_images"
+                        and str(result).startswith("Error:")
+                    ):
+                        # A malformed or unavailable visual evaluator is a
+                        # bounded capability failure, not a reason to spend the
+                        # remaining local-model budget repeating the identical
+                        # expensive call.  Keep the failure as evidence and
+                        # force this stage to finish from repository/readback
+                        # evidence; a later browser quality gate may try vision
+                        # again in its own fresh role context.
+                        schemas[:] = [
+                            schema
+                            for schema in schemas
+                            if _schema_name(schema) != "inspect_images"
+                        ]
+                        conversation.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Visual evaluation failed and inspect_images is now "
+                                    "disabled for this stage. Do not retry it. Complete the "
+                                    "response_contract now using the available repository and "
+                                    "readback evidence, and record the visual limitation when "
+                                    "it is relevant."
+                                ),
+                            }
+                        )
+                        self.events.publish(
+                            "ultra.visual_retry_suppressed",
+                            "Disabled inspect_images after a failed visual evaluation in this stage.",
+                            run_id=request.run_id,
+                            node_id=request.node_id,
+                            role=self.role.value,
+                            phase=request.phase,
+                        )
+                    if (
                         local_governed_mutation_phase
                         and effective_call.name in _READ_TOOLS
                         and not str(result).startswith("Error:")

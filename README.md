@@ -159,14 +159,16 @@ Ultra Plan adds a user-selected planning boundary before mutation. Selecting it
 or entering `/ultra-plan` opens the planning workspace. The browser asks as many
 material questions as needed, presents one editable plan document, then uses two
 explicit confirmations: **Prepare agents** shows the exact first-layer team, and
-**Approve & start** hands that revision back to the terminal. Execution never
-depends on the browser remaining open.
+**Approve & start** hands that revision to the runtime. Execution never depends
+on the browser remaining open.
 
-The web surface has only two pages. Plan owns the pre-execution conversation and
-approval. Live is a read-only projection of current work, the agent tree, durable
-timeline, and recorded diffs. The terminal/runtime remains the control plane and
-source of truth; the browser exposes only small blocker actions such as retry,
-change model, allow/deny, and stop safely.
+Open `/chat` for the primary Codex-style Web workspace. It combines the durable
+conversation, summarized reasoning/tool activity, expandable plan tasks, agent
+dock, floating Outputs card, model picker, approvals, recovery, and the composer,
+so normal work can continue without returning to the terminal. Plan keeps the
+focused editable planning document and Live keeps the read-only agent tree and
+timeline. The runtime remains the control plane and source of truth; Chat routes
+each message through that same durable semantic and permission boundary.
 
 The persistent terminal keeps the durable workspace conversation in its main
 surface. Failed partial model streams and raw reasoning are never promoted into
@@ -188,8 +190,8 @@ requiring it to pass a pixel-only Vision probe. A conclusive probe failure is
 cached and pauses the task at the visual-evidence gate after one attempt; it is
 never converted into a successful Output. A capable model then scores, ranks,
 and cites visible facts for each image. `publish_output` accepts only current
-Vision-backed images and builds the generic Output page with independently
-copyable sections and attachments. No social-platform mode, template, or
+Vision-backed images and publishes independently copyable sections and
+attachments into Chat's floating Outputs card. No social-platform mode, template, or
 destination preference is inferred or persisted.
 
 `/pause` records a cooperative pause request and stops new scheduling. The UI
@@ -279,7 +281,8 @@ python agent/main.py --workspace /path/to/project
    strategy, expected workspace changes, and task-bound verification.
 3. Deterministic validation checks every plan; a separate critic is used only
    for complex or high-risk work.
-4. Open `/ultra-plan`, edit or revise the plan, then use the explicit Approve & Start action.
+4. Open `/chat` for the unified workspace, or `/ultra-plan` for the focused plan
+   editor, then use the explicit Approve & Start action.
 5. Routing and recursive depth are selected from task complexity and model
    capability. Use `/ultra-plan` only when you explicitly want the editable planning
    boundary before mutation. Changes requested during work are applied only after
@@ -316,6 +319,7 @@ model step. Use `/advanced-tracing` when durable technical detail is needed.
 
 | Command | Effect |
 |---|---|
+| `/chat` | Open the unified Codex-style workspace and continue working there |
 | `/ultra-plan` | Open Ultra Plan and its editable document / first-layer approval flow |
 | `/live` | Open the simple read-only progress workspace |
 | `/todo` | Inspect the goal, tasks, criteria, and verification evidence |

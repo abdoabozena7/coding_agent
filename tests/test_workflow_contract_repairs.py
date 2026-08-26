@@ -29,6 +29,7 @@ from agent.ultra_models import (
     WorkNode,
     normalize_contract_path,
 )
+from agent.workflow import WorkflowBoundaryKind, WorkflowStageCheckpointV1
 from agent import tools
 
 
@@ -50,6 +51,27 @@ def test_contract_path_drops_only_the_conceptual_workspace_root() -> None:
     assert normalize_contract_path("src/workspace/App.js") == "src/workspace/App.js"
     with pytest.raises(ValueError):
         normalize_contract_path("workspace/../outside.txt")
+
+
+def test_stage_checkpoint_v2_keeps_legacy_defaults_and_recovery_state() -> None:
+    legacy = WorkflowStageCheckpointV1(stage="master_plan").to_dict()
+    assert legacy["version"] == 2
+    assert legacy["failed_models"] == []
+    assert legacy["retry_not_before"] is None
+    assert legacy["auto_resumable"] is False
+
+    recovered = WorkflowStageCheckpointV1(
+        stage="master_plan",
+        recovery_disposition="model_failover",
+        failed_models=("model-a", "model-b"),
+        retry_not_before=123.0,
+        source_run_id="run-1",
+        auto_resumable=True,
+    ).to_dict()
+    assert recovered["failed_models"] == ["model-a", "model-b"]
+    assert recovered["source_run_id"] == "run-1"
+    assert recovered["auto_resumable"] is True
+    assert WorkflowBoundaryKind.HARNESS_DEFECT.value == "harness_defect"
 
 
 def test_runtime_capability_report_contains_the_real_tool_contract() -> None:
@@ -410,8 +432,8 @@ def test_restart_reconciles_terminal_ultra_failure_with_stale_running_goal() -> 
             )
 
             reconciled = store.get_goal(goal.id)
-            assert reconciled.status is GoalStatus.BLOCKED
-            assert reconciled.metadata["resume_action"] == "Retry"
+            assert reconciled.status is GoalStatus.RECOVERING
+            assert reconciled.metadata["resume_action"] == ""
             assert reconciled.metadata["waiting_on"] == "recovery"
             assert reconciled.metadata["waiting_question"] == ""
             assert reconciled.metadata["auto_retryable"] is True
@@ -467,9 +489,10 @@ def test_restart_reconciles_revision_required_ultra_with_stale_running_goal() ->
             )
 
             reconciled = store.get_goal(goal.id)
-            assert reconciled.status is GoalStatus.PAUSED
-            assert reconciled.metadata["resume_action"] == "ultra_replan"
-            assert reconciled.metadata["waiting_on"] == "diagnosis"
+            assert reconciled.status is GoalStatus.RECOVERING
+            assert reconciled.metadata["resume_action"] == ""
+            assert reconciled.metadata["waiting_on"] == "recovery"
+            assert reconciled.metadata["auto_retryable"] is True
             assert "THREE is not defined" in reconciled.metadata["replan_feedback"]
             assert reconciled.metadata["terminal_ultra_failure"] == {
                 "run_id": run.id,
@@ -548,8 +571,8 @@ def test_restart_candidate_error_overrides_stale_harness_contract_label() -> Non
             )
 
             reconciled = store.get_goal(goal.id)
-            assert reconciled.status is GoalStatus.PAUSED
-            assert reconciled.metadata["resume_action"] == "ultra_replan"
+            assert reconciled.status is GoalStatus.RECOVERING
+            assert reconciled.metadata["resume_action"] == ""
             assert reconciled.metadata["auto_retryable"] is True
             assert "THREE is not defined" in reconciled.metadata["replan_feedback"]
             assert "verification_blocker" not in reconciled.metadata
@@ -1096,7 +1119,8 @@ def test_absolute_in_workspace_tool_paths_are_normalized_generically() -> None:
                 task_id="T001",
                 actor="coordinator",
             )
-            assert result.splitlines() == ["read me"]
+            assert result.splitlines()[0] == "read me"
+            assert "[HARNESS_REF action:" in result
             action = store.list_actions(goal_id)[-1]
             assert json.loads(action["args_json"])["arguments"]["path"] == "first.txt"
         finally:

@@ -62,6 +62,7 @@ from .models import DomainError, GoalStatus
 from .providers import get_provider
 from .runtime import AgentRuntime, ProviderUnavailableError, RuntimeErrorBase, SliceResult
 from .safety import redact_data, redact_text
+from .ultra import AgentProtocolError
 from .session_owner import SessionOwnerLease
 from .rock_coding_agent_intro import play_intro
 from .sandbox import AccessLevel, DockerSandbox, PermissionAdapter, SandboxError
@@ -142,6 +143,50 @@ def _provider_request_failure(error: BaseException) -> ProviderRequestError | No
             current, "__context__", None
         )
     return None
+
+
+def _semantic_recovery_failure_kinds(
+    pending_semantic: Mapping[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Return ``(contract_failure, provider_failure)`` for a saved turn.
+
+    A pending semantic checkpoint only proves that a turn is unfinished. It
+    does not prove that the provider failed: the model may have returned a
+    response that the schema or semantic validator rejected. Validation
+    category is authoritative when present; the coarser failure kind supports
+    legacy checkpoints.
+    """
+
+    if not isinstance(pending_semantic, Mapping):
+        return False, False
+    validation_raw = pending_semantic.get("last_validation_error")
+    validation = dict(validation_raw) if isinstance(validation_raw, Mapping) else {}
+    category = str(validation.get("category") or "").strip().casefold()
+    failure_kind = str(pending_semantic.get("failure_kind") or "").strip().casefold()
+    contract_failure = category in {"schema", "semantic", "contract"} or (
+        not category and failure_kind in {"schema", "semantic", "contract"}
+    )
+    provider_failure = not contract_failure and (
+        category
+        in {
+            "provider",
+            "transport",
+            "network",
+            "quota",
+            "rate_limit",
+            "timeout",
+        }
+        or failure_kind
+        in {
+            "provider",
+            "transport",
+            "network",
+            "quota",
+            "rate_limit",
+            "timeout",
+        }
+    )
+    return contract_failure, provider_failure
 
 
 def _full_auto_retry_delay(attempt: int) -> float:
@@ -258,6 +303,28 @@ def _strongest_local_model(
         descriptor
         for descriptor in models
         if descriptor.execution_class is ExecutionClass.LOCAL
+        and descriptor.supports_tools
+        and not (_local_model_identity_keys(descriptor) & excluded_keys)
+    )
+    return max(candidates, key=_local_model_strength, default=None)
+
+
+def _strongest_cloud_model(
+    models: Iterable[ModelDescriptor],
+    *,
+    excluded: Iterable[str] = (),
+) -> ModelDescriptor | None:
+    """Choose the strongest compatible cloud model without crossing to local."""
+
+    excluded_keys = {
+        str(item).strip().casefold()
+        for item in excluded
+        if str(item).strip()
+    }
+    candidates = tuple(
+        descriptor
+        for descriptor in models
+        if descriptor.execution_class is ExecutionClass.CLOUD
         and descriptor.supports_tools
         and not (_local_model_identity_keys(descriptor) & excluded_keys)
     )
@@ -1032,7 +1099,7 @@ def choose_interaction_mode(
         return selected.value
     print("Mode", file=output)
     print("  1. execution    automatic Chat or recursive execution for each message", file=output)
-    print("  2. ultra-plan   explicit browser planning, then Execution", file=output)
+    print("  2. ultra-plan   explicit terminal plan review, then Execution", file=output)
     while True:
         choice = input_func("mode> ").strip().lower()
         aliases = {"1": "normal", "2": "plan", "execution": "normal", "ultra-plan": "plan", "ultraplan": "plan"}
@@ -1179,7 +1246,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=lambda value: InteractionMode.parse(value).value,
         metavar="{execution,ultra-plan}",
         help=(
-            "Choose Execution or Ultra Plan, which opens browser planning before "
+            "Choose Execution or Ultra Plan, which keeps an explicit terminal review before "
             "the same recursive execution engine. Legacy saved mode spellings remain accepted."
         ),
     )
@@ -1199,6 +1266,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="TEXT",
         help="Run a public UI command (repeatable), for example --command '/help'.",
+    )
+    parser.add_argument(
+        "--web-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--auto",
@@ -1384,8 +1456,9 @@ def _set_interaction_mode(
         return needs_ultra_foundation
     if selected == InteractionMode.PLAN:
         console.write(
-            "ULTRA PLAN active: the browser planning workspace owns the next request. "
-            "Nothing changes until the plan and first-layer agents are approved."
+            "ULTRA PLAN active: the next request stops at an explicit plan review. "
+            "The complete plan and approval actions stay available in this terminal; "
+            "use /chat only when you want the Web workspace."
         )
         return needs_ultra_foundation
     suffix = (
@@ -1820,13 +1893,86 @@ def _execute_model(runtime: AgentRuntime, console: ConsoleUI, value: str | None,
 def _run_auto(runtime: AgentRuntime, console: ConsoleUI) -> SliceResult:
     console.write(
         "Durable goal mode is active. No-progress attempts self-reprompt until completion or real user input; "
-        "the durable retry policy retries transient provider failures and pauses repeated failures for repair; "
+        "the durable retry policy keeps transient provider failures at a saved recovering checkpoint; "
         "press Ctrl-C to checkpoint."
     )
     def checkpoint(_result: SliceResult) -> None:
         _show_runtime_state(runtime, console)
 
-    result = runtime.continue_until_boundary(on_checkpoint=checkpoint)
+    planning_result: Any = None
+    while True:
+        planning_goal = runtime.active_goal()
+        if (
+            planning_goal is None
+            or planning_goal.status not in {
+                GoalStatus.DISCOVERING,
+                GoalStatus.REVISING,
+                GoalStatus.RECOVERING,
+            }
+            or not bool(planning_goal.metadata.get("auto_retryable"))
+        ):
+            break
+        runtime.wait_for_scheduled_retry()
+        console.write(
+            "Planning recovery is resuming the saved stage; accepted work will not be replayed."
+        )
+        planning_result = runtime.resume()
+    result = (
+        runtime.continue_until_boundary(on_checkpoint=checkpoint)
+        if runtime.active_goal() is not None
+        else planning_result
+    )
+    while True:
+        recovery_goal = runtime.active_goal()
+        if (
+            recovery_goal is None
+            or recovery_goal.status not in {
+                GoalStatus.BLOCKED,
+                GoalStatus.PAUSED,
+                GoalStatus.RECOVERING,
+            }
+            or not bool(recovery_goal.metadata.get("auto_retryable"))
+            or str(recovery_goal.metadata.get("waiting_question") or "").strip()
+        ):
+            break
+        runtime.wait_for_scheduled_retry()
+        console.write(
+            "Recovery is resuming the same saved execution checkpoint; completed mutations will not be replayed."
+        )
+        resumed = runtime.resume()
+        result = (
+            runtime.continue_until_boundary(on_checkpoint=checkpoint)
+            if runtime.active_goal() is not None
+            else resumed
+        )
+    # Recursive convergence returns its engine result object. Convert that
+    # internal value into the same terminal boundary contract used by Normal
+    # execution so an exhausted saved recovery never looks like a silent hang.
+    boundary_goal = runtime.active_goal()
+    if not isinstance(result, SliceResult) and boundary_goal is not None:
+        boundary_needs_user = boundary_goal.status in {
+            GoalStatus.AWAITING_PLAN_APPROVAL,
+            GoalStatus.PAUSED,
+            GoalStatus.BLOCKED,
+        } or (
+            boundary_goal.status is GoalStatus.RECOVERING
+            and not bool(boundary_goal.metadata.get("auto_retryable"))
+        )
+        boundary_reason = str(
+            boundary_goal.metadata.get("waiting_question")
+            or boundary_goal.metadata.get("retry_reason")
+            or ""
+        )
+        result = SliceResult(
+            boundary_goal.status.value,
+            f"Workflow checkpointed at {boundary_goal.status.value}.",
+            completed=boundary_goal.status is GoalStatus.COMPLETED,
+            needs_user=boundary_needs_user,
+            phase="paused" if boundary_needs_user else boundary_goal.status.value,
+            reason=boundary_reason,
+            waiting_on=str(boundary_goal.metadata.get("waiting_on") or ""),
+            resume_action="Retry" if boundary_needs_user else "",
+        )
     # Bounded Action requests do not create a Goal row.  Full access still
     # owns their unattended continuation contract, so consume the same
     # durable missing-evidence retry claims used by the interactive worker.
@@ -3216,6 +3362,8 @@ def _open_local_web_view(
     console: ConsoleUI,
     view_name: str,
 ) -> None:
+    if view_name == "output":
+        view_name = "chat"
     server = getattr(runtime, "local_web_server", None)
     running = getattr(server, "running", False) if server is not None else False
     if not isinstance(running, bool) or not running:
@@ -3223,11 +3371,12 @@ def _open_local_web_view(
         return
     public_view = (
         view_name
-        if view_name in {"plan", "live", "output", "show-diff", "advanced-tracing"}
+        if view_name in {"chat", "plan", "live", "output", "show-diff", "advanced-tracing"}
         else "live"
     )
     result = server.open_view(public_view)
     label = {
+        "chat": "Chat",
         "plan": "Ultra Plan",
         "live": "Execution Live",
         "output": "Output",
@@ -3260,6 +3409,14 @@ def _uses_plan_web_workspace(runtime: AgentRuntime) -> bool:
         return str(runtime.interaction_mode.value).casefold() == "plan"
     except (StateStoreError, ValueError, TypeError, KeyError, AttributeError):
         return False
+
+
+def _auto_open_browser_enabled() -> bool:
+    """Keep terminal launches terminal-first unless explicitly opted in."""
+
+    return str(os.getenv("GA3BAD_AUTO_OPEN_BROWSER") or "").strip().casefold() in {
+        "1", "true", "yes", "on",
+    }
 
 
 def execute_command(
@@ -3503,7 +3660,7 @@ def execute_command(
         console.write("Guidance saved for the current goal.")
         return True
     if command.kind == InternalActionKind.EFFECTIVE_PLAN:
-        _open_local_web_view(runtime, console, "plan")
+        console.write(_effective_plan_text(runtime))
         return True
     if command.kind == InternalActionKind.ULTRA_DETAILS:
         console.write(_ultra_details_text(runtime, console))
@@ -3556,7 +3713,12 @@ def execute_command(
             _set_interaction_mode(
                 runtime, console, preferences, InteractionMode.PLAN, detailed=False
             )
-        _open_local_web_view(runtime, console, "plan")
+            console.write(
+                "Ultra Plan is ready in this terminal. Send a request; the complete "
+                "plan will appear here before any workspace change."
+            )
+        else:
+            console.write(render_plan(runtime.dashboard()))
         return True
     if command.kind == CommandKind.LIVE:
         _open_local_web_view(runtime, console, "live")
@@ -3577,18 +3739,7 @@ def execute_command(
         _open_local_web_view(runtime, console, "review")
         return True
     if command.kind == InternalActionKind.CHAT:
-        entries = runtime.store.list_timeline_entries(runtime.session_id, limit=500)
-        if not entries:
-            console.write("No durable conversation has been recorded yet.")
-        for entry in entries:
-            if str(entry.get("visibility")) != "transcript":
-                continue
-            message = entry.get("message") or {}
-            if isinstance(message, Mapping):
-                console.write(
-                    f"{str(message.get('role') or 'assistant').upper()} · {entry.get('created_at', '')}\n"
-                    f"{message.get('content', '')}"
-                )
+        _open_local_web_view(runtime, console, "chat")
         return True
     if command.kind == InternalActionKind.EXPLORER:
         path = str(Path(runtime.workspace).resolve(strict=True))
@@ -3677,7 +3828,6 @@ def execute_command(
                 publisher = getattr(runtime, "publish_result_output", None)
                 if callable(publisher):
                     publisher(result.message, title="Task output")
-            _open_local_web_view(runtime, console, "output")
     if (
         result is not None
         and runtime.sleep_mode_policy() == "full"
@@ -3697,12 +3847,17 @@ def execute_command(
         and _uses_plan_web_workspace(runtime)
     ):
         view = runtime.dashboard()
-        console.write(f"Plan r{view.plan_revision} is ready. Opening Plan Studio…")
-        _open_local_web_view(runtime, console, "plan")
+        console.write(render_plan(view))
+        console.write(
+            f"Plan r{view.plan_revision} is ready in the terminal. "
+            "Approve, request changes, or choose Open in website from the review card."
+        )
     try:
         actual_mode = (
             InteractionMode.PLAN
             if runtime.interaction_mode.value == "plan"
+            else InteractionMode.ULTRA
+            if preferences.mode is InteractionMode.ULTRA
             else InteractionMode.NORMAL
         )
         if actual_mode is not preferences.mode:
@@ -3714,6 +3869,18 @@ def execute_command(
     if isinstance(pending_intake, (tuple, list)) and pending_intake:
         _show_questions(runtime, console)
     _show_runtime_state(runtime, console)
+    if command.kind is CommandKind.RESUME:
+        goal = runtime.active_goal()
+        if (
+            goal is not None
+            and goal.metadata.get("ultra_run_id")
+            and goal.status not in {GoalStatus.COMPLETED, GoalStatus.CANCELLED}
+        ):
+            console.write(
+                "Execution: resumed the saved recursive checkpoint; continuing to completion "
+                "or a real boundary."
+            )
+            _run_auto(runtime, console)
     goal_mode_triggers = {
         InternalActionKind.GOAL,
         InternalActionKind.APPROVE,
@@ -4207,6 +4374,7 @@ def _persistent_interactive_loop(
         on_exit=exit_session,
         output=console.stream,
         no_color=not console.color,
+        reduced_motion=console.reduced_motion,
     )
     try:
         durable_queue_count = runtime.store.count_queued_prompts(runtime.session_id)
@@ -4252,6 +4420,67 @@ def _persistent_interactive_loop(
         pending_plan_key = ""
         pending_completion_attention_id = ""
         pending_completion_goal_id = ""
+        parked_recovery_goal_id = ""
+
+        def automatic_recovery_allowed() -> bool:
+            """Return whether the saved checkpoint may resume without input."""
+
+            goal = runtime.active_goal()
+            if goal is None:
+                return True
+            metadata = goal.metadata
+            if bool(metadata.get("hard_stop")):
+                return False
+            if metadata.get("auto_retryable") is False:
+                return False
+            provider_recovery = (
+                dict(metadata.get("provider_recovery") or {})
+                if isinstance(metadata.get("provider_recovery"), Mapping)
+                else {}
+            )
+            provider_capacity_wait = bool(
+                provider_recovery.get("auto_resumable")
+                and str(metadata.get("waiting_on") or "").casefold() == "provider"
+                and str(provider_recovery.get("state") or "").casefold()
+                in {"recovering", "retrying", "waiting", "cloud_failover"}
+            )
+            if bool(metadata.get("recovery_duplicate_suppressed")) and not provider_capacity_wait:
+                return False
+            return provider_capacity_wait or str(metadata.get("recovery_strategy") or "") != (
+                "await_cloud_or_harness_state_change"
+            )
+
+        def park_exhausted_recovery() -> None:
+            """Turn exhausted automatic recovery into one actionable checkpoint."""
+
+            nonlocal parked_recovery_goal_id
+            goal = runtime.active_goal()
+            if goal is None or (
+                parked_recovery_goal_id == goal.id
+                and goal.status is GoalStatus.PAUSED
+            ):
+                return
+            parked_recovery_goal_id = goal.id
+            try:
+                if goal.status is not GoalStatus.PAUSED:
+                    runtime.pause("automatic recovery exhausted; waiting for /resume")
+            except Exception as exc:
+                store.append_log(f"recovery pause: {redact_text(str(exc), 500)}")
+            store.update_identity(
+                workspace=str(runtime.workspace),
+                model=str(runtime.model_name),
+                status="paused",
+                workflow_mode=preferences.mode.value,
+            )
+            store.set_activity(
+                ActivityStage.PAUSED,
+                "Saved checkpoint is paused · use /resume after fixing the provider or harness",
+                running=False,
+            )
+            store.append_transcript(
+                "assistant",
+                "Automatic recovery stopped at the saved checkpoint. Use /resume when the provider or harness is ready.",
+            )
 
         def clear_pending_plan_attention(*, origin: str = "controller") -> None:
             """Retire a stale plan card after approval, editing, or cancellation."""
@@ -4384,6 +4613,7 @@ def _persistent_interactive_loop(
                 permission_adapter=adapter,
                 session_id=target,
             )
+            runtime.terminal_only = bool(getattr(previous, "terminal_only", False))
             runtime.web_control_state_sink = lambda connected: store.set_control_surface(
                 "web" if connected else "terminal_fallback"
             )
@@ -4460,6 +4690,8 @@ def _persistent_interactive_loop(
                         "plan" if preferences.mode is InteractionMode.PLAN else "working"
                     )
                     if (
+                        _auto_open_browser_enabled()
+                        and
                         _uses_plan_web_workspace(runtime)
                         and not workspace_auto_opened
                     ):
@@ -4684,9 +4916,12 @@ def _persistent_interactive_loop(
         def handle_model(
             *,
             local_only: bool = False,
+            cloud_only: bool = False,
             automatic: bool = False,
             exclude_model_ids: Iterable[str] = (),
         ) -> bool:
+            if local_only and cloud_only:
+                raise ValueError("model selection cannot be both local-only and cloud-only")
             excluded_model_ids = tuple(
                 str(item).strip()
                 for item in exclude_model_ids
@@ -4711,7 +4946,34 @@ def _persistent_interactive_loop(
                     if descriptor.execution_class is ExecutionClass.LOCAL
                     and descriptor.supports_tools
                 )
+            elif cloud_only:
+                models = tuple(
+                    descriptor
+                    for descriptor in models
+                    if descriptor.execution_class is ExecutionClass.CLOUD
+                    and descriptor.supports_tools
+                )
             if not models:
+                if automatic and cloud_only:
+                    current_goal = runtime.active_goal()
+                    if current_goal is not None:
+                        recovery = dict(
+                            current_goal.metadata.get("provider_recovery") or {}
+                        )
+                        runtime.store.update_goal_metadata(
+                            current_goal.id,
+                            provider_recovery={
+                                **recovery,
+                                "state": "waiting",
+                                "automatic_fallback": False,
+                                "cloud_pool_exhausted": True,
+                                "cloud_pool_checked_at": time.time(),
+                                "failed_models": sorted(
+                                    set(recovery.get("failed_models") or ())
+                                    | set(excluded_model_ids)
+                                ),
+                            },
+                        )
                 detail = "; ".join(f"{item.source}: {item.message}" for item in catalog.diagnostics)
                 store.set_activity(ActivityStage.PROBLEM, "No model is currently available", running=False)
                 store.append_transcript(
@@ -4723,6 +4985,10 @@ def _persistent_interactive_loop(
                             else "No compatible tool-capable local model is available."
                         )
                         if local_only
+                        else "No alternate compatible tool-capable cloud model is available."
+                        if cloud_only and excluded_model_ids
+                        else "No compatible tool-capable cloud model is available."
+                        if cloud_only
                         else "No tool-capable model is available."
                     )
                     + (f" {detail}" if detail else ""),
@@ -4732,18 +4998,49 @@ def _persistent_interactive_loop(
                 # Discovery is deterministic and Ollama-first. Rank the
                 # advertised local envelopes so a fallback does not silently
                 # choose a smaller model merely because its name sorts first.
-                descriptor = _strongest_local_model(
-                    models,
-                    excluded=excluded_model_ids,
+                descriptor = (
+                    _strongest_local_model(models, excluded=excluded_model_ids)
+                    if local_only
+                    else _strongest_cloud_model(models, excluded=excluded_model_ids)
+                    if cloud_only
+                    else max(models, key=_local_model_strength, default=None)
                 )
                 if descriptor is None:
+                    if cloud_only:
+                        current_goal = runtime.active_goal()
+                        if current_goal is not None:
+                            recovery = dict(
+                                current_goal.metadata.get("provider_recovery") or {}
+                            )
+                            runtime.store.update_goal_metadata(
+                                current_goal.id,
+                                provider_recovery={
+                                    **recovery,
+                                    "state": "waiting",
+                                    "automatic_fallback": False,
+                                    "cloud_pool_exhausted": True,
+                                    "cloud_pool_checked_at": time.time(),
+                                    "failed_models": sorted(
+                                        set(recovery.get("failed_models") or ())
+                                        | set(excluded_model_ids)
+                                    ),
+                                },
+                            )
                     store.set_activity(
                         ActivityStage.PROBLEM,
                         (
                             "No alternate compatible local model is available"
                             if excluded_model_ids
                             else "No compatible local model is available"
-                        ),
+                        )
+                        if local_only
+                        else (
+                            "No alternate compatible cloud model is available"
+                            if excluded_model_ids
+                            else "No compatible cloud model is available"
+                        )
+                        if cloud_only
+                        else "No alternate compatible model is available",
                         running=False,
                     )
                     return False
@@ -4850,6 +5147,54 @@ def _persistent_interactive_loop(
                     )
                     + f"{descriptor.provider}/{descriptor.model} and will resume the saved stage."
                     + (" Accepted quality gates remain unchanged." if accepted_scope else ""),
+                )
+            elif automatic and cloud_only:
+                current_goal = runtime.active_goal()
+                if current_goal is not None:
+                    recovery = dict(current_goal.metadata.get("provider_recovery") or {})
+                    tried = list(
+                        dict.fromkeys(
+                            (
+                                *(
+                                    str(item)
+                                    for item in recovery.get("failed_models", ())
+                                    if str(item)
+                                ),
+                                descriptor.id,
+                            )
+                        )
+                    )
+                    runtime.store.update_goal_metadata(
+                        current_goal.id,
+                        retry_after_ms=0,
+                        retry_not_before=None,
+                        auto_retryable=True,
+                        provider_recovery={
+                            **recovery,
+                            "state": "cloud_failover",
+                            "automatic_fallback": False,
+                            "provider": descriptor.provider,
+                            "model": descriptor.model,
+                            "execution_class": descriptor.execution_class.value,
+                            "failed_models": tried,
+                            "cloud_pool_exhausted": False,
+                        },
+                    )
+                    runtime.store.append_event(
+                        "provider.cloud_failover",
+                        goal_id=current_goal.id,
+                        entity_type="model",
+                        entity_id=descriptor.id,
+                        payload={
+                            "provider": descriptor.provider,
+                            "model": descriptor.model,
+                            "automatic": True,
+                            "local_fallback": False,
+                        },
+                    )
+                store.append_transcript(
+                    "assistant",
+                    f"Recovery switched to cloud {descriptor.provider}/{descriptor.model} and will resume the saved stage.",
                 )
             else:
                 store.append_transcript(
@@ -5061,7 +5406,18 @@ def _persistent_interactive_loop(
                         detailed=False,
                     )
                     store.update_workflow_mode("plan")
-                _open_local_web_view(runtime, console, "plan")
+                    app.open_details(
+                        "Ultra Plan",
+                        "Ultra Plan is selected. Send a request and its complete plan "
+                        "will open here for review before workspace changes begin.",
+                        kind="plan",
+                    )
+                else:
+                    app.open_details(
+                        f"Plan r{runtime.dashboard().plan_revision}",
+                        render_plan(runtime.dashboard()),
+                        kind="plan",
+                    )
                 return True
             if command.kind is CommandKind.LIVE:
                 _open_local_web_view(runtime, console, "live")
@@ -5095,32 +5451,7 @@ def _persistent_interactive_loop(
                 _open_local_web_view(runtime, console, "history")
                 return True
             if command.kind is InternalActionKind.CHAT:
-                entries = runtime.store.list_timeline_entries(runtime.session_id, limit=500)
-                lines: list[str] = []
-                last_message: tuple[str, str] | None = None
-                for entry in entries:
-                    if str(entry.get("visibility")) != "transcript":
-                        continue
-                    message = entry.get("message") or {}
-                    if not isinstance(message, Mapping):
-                        continue
-                    role = str(message.get("role") or "assistant").upper()
-                    content = str(message.get("content") or "").strip()
-                    current_message = (role, content)
-                    if content and current_message != last_message:
-                        last_message = current_message
-                        lines.extend((f"{role} · {entry.get('created_at', '')}", content, ""))
-                project_name = Path(runtime.workspace).resolve().name
-                transcript_text = (
-                    "\n".join(lines)
-                    if lines
-                    else "No durable conversation has been recorded yet."
-                )
-                app.open_details(
-                    f"Workspace chat · {project_name}",
-                    f"Current project: {project_name}\nSession: {runtime.session_id}\n\n{transcript_text}",
-                    kind="chat",
-                )
+                _open_local_web_view(runtime, console, "chat")
                 return True
             if command.kind is InternalActionKind.EXPLORER:
                 try:
@@ -5357,6 +5688,62 @@ def _persistent_interactive_loop(
                             pending_semantic = None
                         semantic_recovery = isinstance(pending_semantic, Mapping)
                         typed_provider_failure = _provider_request_failure(exc)
+                        (
+                            semantic_contract_failure,
+                            semantic_provider_failure,
+                        ) = _semantic_recovery_failure_kinds(
+                            pending_semantic if semantic_recovery else None
+                        )
+                        recoverable_harness_failure = False
+                        stable_harness_defect_boundary = False
+                        failed_checkpoint: dict[str, Any] = {}
+                        if isinstance(exc, AgentProtocolError):
+                            try:
+                                failed_ultra_run = runtime.active_ultra_run()
+                                failed_engine_metadata = dict(
+                                    failed_ultra_run.config.get("engine_metadata") or {}
+                                )
+                                failed_checkpoint = dict(
+                                    failed_engine_metadata.get("foundation_checkpoint")
+                                    or {}
+                                )
+                                recoverable_harness_failure = bool(
+                                    failed_checkpoint.get("auto_resumable")
+                                    or failed_checkpoint.get("resumable")
+                                )
+                            except Exception:
+                                recoverable_harness_failure = False
+                        if recoverable_harness_failure:
+                            try:
+                                _defect_goal, stable_harness_defect_boundary = (
+                                    runtime.record_harness_defect_candidate(
+                                        str(exc),
+                                        failed_checkpoint,
+                                    )
+                                )
+                            except Exception as defect_audit_error:
+                                store.append_log(
+                                    "harness defect audit failed: "
+                                    f"{redact_text(str(defect_audit_error), 800)}"
+                                )
+                                stable_harness_defect_boundary = False
+                            if stable_harness_defect_boundary:
+                                recoverable_harness_failure = False
+                        provider_status = (
+                            typed_provider_failure.diagnostic.status_code
+                            if typed_provider_failure is not None
+                            else None
+                        )
+                        credential_boundary = provider_status in {401, 403} or any(
+                            marker in str(exc).casefold()
+                            for marker in (
+                                "missing api key",
+                                "api key is required",
+                                "invalid api key",
+                                "authentication required",
+                                "invalid credential",
+                            )
+                        )
                         # Providers normally expose a typed diagnostic, but
                         # the runtime deliberately wraps legacy/raw provider
                         # exceptions (including plain ``429 quota`` or DNS
@@ -5366,8 +5753,18 @@ def _persistent_interactive_loop(
                         # to the local fallback it was explicitly asked to use.
                         provider_failure = (
                             typed_provider_failure is not None
-                            or isinstance(exc, ProviderUnavailableError)
-                            or semantic_recovery
+                            or (
+                                not semantic_contract_failure
+                                and (
+                                    isinstance(exc, ProviderUnavailableError)
+                                    or semantic_provider_failure
+                                )
+                            )
+                        )
+                        recoverable_failure = (
+                            provider_failure
+                            or semantic_contract_failure
+                            or recoverable_harness_failure
                         )
                         local_provider = (
                             str(getattr(runtime, "execution_class", "local")).casefold()
@@ -5440,20 +5837,35 @@ def _persistent_interactive_loop(
                             parse_command("/resume") if semantic_recovery else last_action
                         )
                         goal = runtime.active_goal()
+                        if stable_harness_defect_boundary:
+                            title = "Harness defect needs attention"
+                            message = str(
+                                (goal.metadata if goal is not None else {}).get(
+                                    "waiting_question"
+                                )
+                                or "The same harness failure survived checkpoint restore and compatible-model failover."
+                            )
                         if (
-                            provider_failure
+                            recoverable_failure
                             and goal is not None
                             and goal.active_plan_revision is None
                         ):
                             try:
-                                runtime.pause("local model failed while starting the saved goal")
-                            except Exception as pause_error:
-                                store.append_log(f"provider recovery pause: {pause_error}")
-                            retry_action = (
-                                runtime.retry_ultra_foundation
-                                if getattr(runtime, "ultra_session", None) is not None
-                                else parse_command("/resume")
-                            )
+                                schedule_recovery = getattr(
+                                    runtime, "_schedule_goal_retry", None
+                                )
+                                if callable(schedule_recovery):
+                                    schedule_recovery(
+                                        goal,
+                                        provider_message,
+                                        recovery_kind="provider_or_contract",
+                                    )
+                            except Exception as recovery_error:
+                                store.append_log(
+                                    "provider recovery scheduling failed: "
+                                    f"{redact_text(str(recovery_error), 800)}"
+                                )
+                            retry_action = None
                         # Schema/semantic contract failures are internal weak-
                         # model recovery work, not user decisions. Give them a
                         # fresh bounded routing cycle in every access mode before
@@ -5514,39 +5926,44 @@ def _persistent_interactive_loop(
                             "assistant",
                             f"{title}. {message} Cause: {provider_message}",
                         )
-                        # Full Auto is an unattended contract: a cloud
-                        # provider/quota/network failure must not turn into a
-                        # hidden terminal approval prompt. Move to the best
-                        # discovered local tool-capable model at the durable
-                        # checkpoint, preserve accepted quality gates, and
-                        # resume the same saved stage. If discovery or the
-                        # local provider fails, fall through to the explicit
-                        # recovery surface with the truthful reason.
-                        try:
-                            sleep_policy = str(runtime.sleep_mode_policy()).casefold()
-                        except Exception:
-                            sleep_policy = "off"
-                        if provider_failure and not local_provider and sleep_policy == "full":
+                        # Provider recovery is an Execution guarantee, not a
+                        # Full Auto-only feature. Preserve the exact durable
+                        # stage and fail over only within the compatible cloud
+                        # pool. Local continuation is an explicit Advanced
+                        # recovery override and is never selected here.
+                        if recoverable_failure and not local_provider and not credential_boundary:
                             fallback_goal = runtime.active_goal()
                             try:
-                                if fallback_goal is not None and fallback_goal.status in {
-                                    GoalStatus.RUNNING,
-                                    GoalStatus.VERIFYING,
-                                    GoalStatus.REVIEWING,
-                                    GoalStatus.RECOVERING,
-                                }:
-                                    runtime.pause("cloud provider failed; preparing Full Auto local fallback")
-                                if handle_model(local_only=True, automatic=True):
+                                failed_cloud_models = _runtime_model_identity_keys(runtime)
+                                if fallback_goal is not None:
+                                    recovery = dict(
+                                        fallback_goal.metadata.get("provider_recovery") or {}
+                                    )
+                                    failed_cloud_models = frozenset(
+                                        {
+                                            *failed_cloud_models,
+                                            *(
+                                                str(item).strip().casefold()
+                                                for item in recovery.get("failed_models", ())
+                                                if str(item).strip()
+                                            ),
+                                        }
+                                    )
+                                if handle_model(
+                                    cloud_only=True,
+                                    automatic=True,
+                                    exclude_model_ids=failed_cloud_models,
+                                ):
                                     start(
                                         runtime.resume,
-                                        summary="Resuming with the strongest available local model",
+                                        summary="Resuming from the saved checkpoint with a compatible cloud model",
                                     )
                                     continue
                             except Exception as fallback_error:
                                 store.append_log(
-                                    f"automatic local fallback failed: {redact_text(str(fallback_error), 800)}"
+                                    f"automatic cloud failover failed: {redact_text(str(fallback_error), 800)}"
                                 )
-                        if provider_failure and local_provider and sleep_policy == "full":
+                        if recoverable_failure and local_provider and not credential_boundary:
                             # A local provider can disappear transiently while
                             # Ollama reloads a model or the GPU recovers. Full
                             # Auto must not turn that into a hidden modal. Save
@@ -5620,9 +6037,9 @@ def _persistent_interactive_loop(
                                                 latest_pending
                                             )
                                             store.set_activity(
-                                                ActivityStage.PAUSED,
-                                                "Full Auto switched to the next compatible local model",
-                                                running=False,
+                                                ActivityStage.CHECKING,
+                                                "Recovery switched to the next compatible local model",
+                                                running=True,
                                             )
                                             store.append_log(
                                                 "sleep.full_auto_local_failover: "
@@ -5631,7 +6048,7 @@ def _persistent_interactive_loop(
                                             )
                                             start(
                                                 parse_command("/resume"),
-                                                summary="Full Auto · resuming with the next local model",
+                                                summary="Recovery · resuming with the next local model",
                                             )
                                             continue
                                     except Exception as failover_error:
@@ -5655,9 +6072,9 @@ def _persistent_interactive_loop(
                                 )
                                 runtime._save_pending_semantic_turn(pending_retry)
                                 store.set_activity(
-                                    ActivityStage.PAUSED,
-                                    f"Local provider unavailable · Full Auto retry {retry_attempt} is scheduled",
-                                    running=False,
+                                    ActivityStage.CHECKING,
+                                    f"Local provider unavailable · recovery retry {retry_attempt} is scheduled",
+                                    running=True,
                                 )
                                 store.append_log(
                                     f"sleep.full_auto_local_retry: semantic stage={semantic_stage or 'route'} "
@@ -5712,9 +6129,9 @@ def _persistent_interactive_loop(
                                                 provider_recovery=recovery_metadata,
                                             )
                                             store.set_activity(
-                                                ActivityStage.PAUSED,
-                                                "Full Auto switched to the next compatible local model",
-                                                running=False,
+                                                ActivityStage.CHECKING,
+                                                "Recovery switched to the next compatible local model",
+                                                running=True,
                                             )
                                             store.append_log(
                                                 "sleep.full_auto_local_failover: "
@@ -5722,7 +6139,7 @@ def _persistent_interactive_loop(
                                             )
                                             start(
                                                 runtime.resume,
-                                                summary="Full Auto · resuming with the next local model",
+                                                summary="Recovery · resuming with the next local model",
                                             )
                                             continue
                                     except Exception as failover_error:
@@ -5751,9 +6168,53 @@ def _persistent_interactive_loop(
                                     provider_recovery=recovery_metadata,
                                 )
                                 store.set_activity(
-                                    ActivityStage.PAUSED,
-                                    f"Local provider unavailable · Full Auto retry {retry_attempt} is scheduled",
-                                    running=False,
+                                    ActivityStage.CHECKING,
+                                    f"Local provider unavailable · recovery retry {retry_attempt} is scheduled",
+                                    running=True,
+                                )
+                                continue
+                        if recoverable_failure and not credential_boundary:
+                            if semantic_recovery:
+                                pending_retry = dict(pending_semantic)
+                                retry_attempt = int(
+                                    pending_retry.get("execution_retry_attempts")
+                                    or pending_retry.get("full_auto_retry_attempts")
+                                    or 0
+                                ) + 1
+                                retry_at = time.time() + _full_auto_retry_delay(
+                                    retry_attempt
+                                )
+                                pending_retry.update(
+                                    {
+                                        "status": "awaiting_provider",
+                                        "execution_retry_attempts": retry_attempt,
+                                        "retry_not_before": retry_at,
+                                        "last_error": provider_message,
+                                        "recovery_disposition": "retry_same_stage",
+                                        "auto_resumable": True,
+                                    }
+                                )
+                                runtime._save_pending_semantic_turn(pending_retry)
+                                store.set_activity(
+                                    ActivityStage.CHECKING,
+                                    f"Provider unavailable · recovery retry {retry_attempt} is scheduled",
+                                    running=True,
+                                )
+                                store.append_log(
+                                    "execution.provider_retry: "
+                                    f"semantic stage={semantic_stage or 'route'} "
+                                    f"attempt={retry_attempt} retry_at={retry_at:.3f}"
+                                )
+                                continue
+                            if goal is not None:
+                                runtime._schedule_provider_retry(
+                                    runtime.store.get_goal(goal.id),
+                                    provider_message,
+                                )
+                                store.set_activity(
+                                    ActivityStage.CHECKING,
+                                    "Provider unavailable · recovery is scheduled",
+                                    running=True,
                                 )
                                 continue
                         recovery_options = [
@@ -6079,6 +6540,7 @@ def _persistent_interactive_loop(
                         if (
                             str(pending_retry.get("status") or "").casefold()
                             == "awaiting_provider"
+                            and automatic_recovery_allowed()
                         ):
                             retry_raw = pending_retry.get("retry_not_before")
                             try:
@@ -6108,6 +6570,54 @@ def _persistent_interactive_loop(
                                 summary="Full access · retrying missing deliverables",
                             )
                             continue
+                    # Provider recovery belongs to Execution itself. Full Auto
+                    # may resolve ordinary approval boundaries, but a saved
+                    # provider/contract checkpoint resumes after backoff in
+                    # every Execution mode.
+                    try:
+                        execution_retry_state = runtime.store.get_workflow_session(
+                            runtime.session_id
+                        ).get("state", {})
+                        execution_retry_raw = execution_retry_state.get(
+                            "pending_semantic_turn"
+                        )
+                        execution_retry = (
+                            dict(execution_retry_raw)
+                            if isinstance(execution_retry_raw, Mapping)
+                            else {}
+                        )
+                    except Exception:
+                        execution_retry = {}
+                    if (
+                        str(execution_retry.get("status") or "").casefold()
+                        == "awaiting_provider"
+                        and not automatic_recovery_allowed()
+                    ):
+                        park_exhausted_recovery()
+                    semantic_auto_recovery = bool(
+                        str(execution_retry.get("status") or "").casefold()
+                        == "awaiting_provider"
+                        and automatic_recovery_allowed()
+                        and (
+                            execution_retry.get("auto_resumable")
+                            or int(execution_retry.get("execution_retry_attempts") or 0) > 0
+                            or int(execution_retry.get("full_auto_retry_attempts") or 0) > 0
+                        )
+                    )
+                    if semantic_auto_recovery:
+                        retry_raw = execution_retry.get("retry_not_before")
+                        try:
+                            semantic_retry_ready = (
+                                retry_raw is None or float(retry_raw) <= time.time()
+                            )
+                        except (TypeError, ValueError):
+                            semantic_retry_ready = True
+                        if semantic_retry_ready:
+                            start(
+                                parse_command("/resume"),
+                                summary="Recovery · resuming the saved provider checkpoint",
+                            )
+                            continue
                     waiting_goal = runtime.active_goal()
                     waiting_until = (
                         waiting_goal.metadata.get("retry_not_before")
@@ -6126,6 +6636,119 @@ def _persistent_interactive_loop(
                         and isinstance(waiting_goal.metadata.get("provider_recovery"), Mapping)
                         else {}
                     )
+                    harness_recovery_metadata = (
+                        dict(waiting_goal.metadata.get("harness_recovery") or {})
+                        if waiting_goal is not None
+                        and isinstance(waiting_goal.metadata.get("harness_recovery"), Mapping)
+                        else {}
+                    )
+                    automatic_goal_recovery = bool(
+                        waiting_goal is not None
+                        and waiting_goal.status in {
+                            GoalStatus.BLOCKED,
+                            GoalStatus.DISCOVERING,
+                            GoalStatus.REVISING,
+                            GoalStatus.RUNNING,
+                            GoalStatus.RECOVERING,
+                            GoalStatus.PAUSED,
+                        }
+                        and waiting_goal.metadata.get("auto_retryable")
+                        and automatic_recovery_allowed()
+                        and not str(
+                            waiting_goal.metadata.get("waiting_question") or ""
+                        ).strip()
+                    )
+                    try:
+                        automatic_retry_ready = bool(
+                            automatic_goal_recovery
+                            and (
+                                waiting_until is None
+                                or float(waiting_until) <= time.time()
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        automatic_retry_ready = automatic_goal_recovery
+                    if automatic_retry_ready and waiting_goal is not None:
+                        disposition = str(
+                            recovery_metadata.get("recovery_disposition")
+                            or harness_recovery_metadata.get("recovery_disposition")
+                            or "retry_same_stage"
+                        ).casefold()
+                        recovery_attempt = int(
+                            recovery_metadata.get("attempts")
+                            or harness_recovery_metadata.get("attempt")
+                            or waiting_goal.metadata.get("consecutive_retries")
+                            or 0
+                        )
+                        failover_marker = int(
+                            recovery_metadata.get("model_failover_attempted_at")
+                            or harness_recovery_metadata.get(
+                                "model_failover_attempted_at"
+                            )
+                            or 0
+                        )
+                        if (
+                            disposition == "model_failover"
+                            and failover_marker < recovery_attempt
+                        ):
+                            failed_models = {
+                                str(item).strip().casefold()
+                                for item in (
+                                    recovery_metadata.get("failed_models", ())
+                                    or harness_recovery_metadata.get("failed_models", ())
+                                )
+                                if str(item).strip()
+                            }
+                            failed_models.update(_runtime_model_identity_keys(runtime))
+                            if recovery_metadata:
+                                recovery_metadata["model_failover_attempted_at"] = recovery_attempt
+                                runtime.store.update_goal_metadata(
+                                    waiting_goal.id,
+                                    provider_recovery=recovery_metadata,
+                                )
+                            else:
+                                harness_recovery_metadata[
+                                    "model_failover_attempted_at"
+                                ] = recovery_attempt
+                                runtime.store.update_goal_metadata(
+                                    waiting_goal.id,
+                                    harness_recovery=harness_recovery_metadata,
+                                )
+                            try:
+                                recovering_in_cloud = (
+                                    str(
+                                        getattr(runtime, "execution_class", "local")
+                                    ).casefold()
+                                    == "cloud"
+                                )
+                                if handle_model(
+                                    local_only=not recovering_in_cloud,
+                                    cloud_only=recovering_in_cloud,
+                                    automatic=True,
+                                    exclude_model_ids=failed_models,
+                                ):
+                                    store.set_activity(
+                                        ActivityStage.CHECKING,
+                                        "Recovery switched to the next compatible model",
+                                        running=True,
+                                    )
+                            except Exception as failover_error:
+                                store.append_log(
+                                    "automatic Execution model failover failed: "
+                                    f"{redact_text(str(failover_error), 800)}"
+                                )
+                        if waiting_goal.status is GoalStatus.RUNNING:
+                            continued_running_goals.discard(waiting_goal.id)
+                            start(
+                                lambda: _run_auto(runtime, console),
+                                summary="Recovery · continuing the saved execution checkpoint",
+                            )
+                        else:
+                            start(
+                                runtime.resume,
+                                summary="Recovery · continuing the saved workflow stage",
+                            )
+                        continue
                     # ``start_goal`` catches planning ProviderUnavailableError
                     # internally and leaves a paused goal instead of raising to
                     # the worker.  Without this branch Full Auto only handled
@@ -6134,15 +6757,17 @@ def _persistent_interactive_loop(
                     # planning stranded the unattended run at a retry card.
                     planning_cloud_failure = (
                         waiting_goal is not None
-                        and waiting_goal.status is GoalStatus.PAUSED
+                        and waiting_goal.status
+                        in {GoalStatus.PAUSED, GoalStatus.RECOVERING}
                         and waiting_goal.active_plan_revision is None
                         and str(getattr(runtime, "execution_class", "local")).casefold() == "cloud"
-                        and recovery_state == "paused"
+                        and recovery_state in {"paused", "recovering", "waiting"}
                         and bool(recovery_metadata.get("error"))
                         and not bool(recovery_metadata.get("automatic_fallback_attempted"))
                     )
                     if (
                         planning_cloud_failure
+                        and automatic_recovery_allowed()
                         and str(getattr(runtime, "sleep_mode_policy", lambda: "off")()).casefold() == "full"
                     ):
                         recovery_metadata["automatic_fallback_attempted"] = True
@@ -6151,15 +6776,27 @@ def _persistent_interactive_loop(
                                 waiting_goal.id,
                                 provider_recovery=recovery_metadata,
                             )
-                            if handle_model(local_only=True, automatic=True):
+                            failed_cloud_models = {
+                                *(
+                                    str(item).strip().casefold()
+                                    for item in recovery_metadata.get("failed_models", ())
+                                    if str(item).strip()
+                                ),
+                                *_runtime_model_identity_keys(runtime),
+                            }
+                            if handle_model(
+                                cloud_only=True,
+                                automatic=True,
+                                exclude_model_ids=failed_cloud_models,
+                            ):
                                 start(
                                     runtime.resume,
-                                    summary="Cloud planning stopped · continuing with the strongest local model",
+                                    summary="Cloud planning recovery · continuing with a compatible cloud model",
                                 )
                                 continue
                         except Exception as fallback_error:
                             store.append_log(
-                                f"automatic planning local fallback failed: {redact_text(str(fallback_error), 800)}"
+                                f"automatic planning cloud failover failed: {redact_text(str(fallback_error), 800)}"
                             )
                     planning_local_failure = (
                         waiting_goal is not None
@@ -6172,6 +6809,7 @@ def _persistent_interactive_loop(
                     )
                     if (
                         planning_local_failure
+                        and automatic_recovery_allowed()
                         and str(
                             getattr(runtime, "sleep_mode_policy", lambda: "off")()
                         ).casefold()
@@ -6294,6 +6932,16 @@ def _persistent_interactive_loop(
                                 == "cloud"
                                 and provider_recovery.get("error")
                             )
+                            local_continuation_ready = False
+                            if cloud_provider_boundary:
+                                try:
+                                    eligibility = runtime.local_continuation_eligibility()
+                                    local_continuation_ready = bool(
+                                        isinstance(eligibility, Mapping)
+                                        and eligibility.get("eligible")
+                                    )
+                                except Exception:
+                                    local_continuation_ready = False
                             verification_retry_state = dict(
                                 waiting_goal.metadata.get("verification_retry_state")
                                 or {}
@@ -6333,7 +6981,7 @@ def _persistent_interactive_loop(
                                         ),
                                     )
                                 )
-                            if cloud_provider_boundary:
+                            if local_continuation_ready:
                                 recovery_options.append(
                                     AttentionOption(
                                         "local",
@@ -6575,7 +7223,7 @@ def _persistent_interactive_loop(
                     # to avoid a tab storm.  The terminal controller promotes
                     # the first stable managed preview to one visible browser
                     # tab, then persists the handoff receipt across restarts.
-                    if goal is not None and not bool(
+                    if _auto_open_browser_enabled() and goal is not None and not bool(
                         goal.metadata.get("preview_browser_opened_at")
                     ) and time.monotonic() - last_preview_probe >= 1.0:
                         last_preview_probe = time.monotonic()
@@ -6625,7 +7273,7 @@ def _persistent_interactive_loop(
 
                     if goal_completed and goal_id not in completed_goals:
                         completed_goals.add(goal_id)
-                        if not bool(goal.metadata.get("completion_browser_handoff_opened_at")):
+                        if _auto_open_browser_enabled() and not bool(goal.metadata.get("completion_browser_handoff_opened_at")):
                             _open_local_web_view(runtime, console, "live")
                             try:
                                 runtime.store.update_goal_metadata(
@@ -7438,6 +8086,7 @@ def _legacy_interactive_loop(
                 if (
                     plan_key
                     and plan_key != deferred_plan_review
+                    and _auto_open_browser_enabled()
                     and _uses_plan_web_workspace(runtime)
                 ):
                     deferred_plan_review = plan_key
@@ -7994,7 +8643,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             "GA3BAD_REDUCED_MOTION", ""
         ).strip().lower() in {"1", "true", "yes", "on"}
         selected_provider = _configure_provider_environment(args.provider, args.model)
-        interactive_launch = bool(args.interactive or not args.command)
+        interactive_launch = bool(args.interactive or (not args.command and not args.web_only))
         explicit_resume_requested = False
         for raw in args.command:
             try:
@@ -8312,6 +8961,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             permission_adapter=permission_adapter,
             session_id=session_id,
         )
+        runtime.terminal_only = not bool(args.web_only)
         # Full autonomy never survives a fresh launch implicitly. The public
         # contract is Normal by default; only an explicit Full access selection
         # may arm unattended retries and boundary resolution for this session.
@@ -8396,6 +9046,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             )
 
         if (
+            _auto_open_browser_enabled()
+            and
             interactive_launch
             and preferences.mode is InteractionMode.PLAN
             and not recovering_workflow
@@ -8414,6 +9066,14 @@ def main(argv: Iterable[str] | None = None) -> int:
                 return 130
             except UserExitRequested:
                 return 0
+        if args.web_only:
+            # Internal project switching launches a detached process whose only
+            # job is to keep the authenticated local Web workspace alive.
+            while True:
+                server = getattr(runtime, "local_web_server", None)
+                if server is None or not bool(getattr(server, "running", False)):
+                    break
+                time.sleep(1)
         if not interactive_launch and preferences.mode == InteractionMode.ULTRA:
             goal = runtime.active_goal()
             if (
@@ -8444,6 +9104,8 @@ def main(argv: Iterable[str] | None = None) -> int:
                 runtime.checkpoint_interrupt()
                 return 130
         if (
+            _auto_open_browser_enabled()
+            and
             (args.interactive or not args.command)
             and recovering_workflow
             and _uses_plan_web_workspace(runtime)
@@ -8455,6 +9117,10 @@ def main(argv: Iterable[str] | None = None) -> int:
         if args.interactive or not args.command:
             interactive_loop(runtime, console, preferences)
         return 0
+    except KeyboardInterrupt:
+        if runtime is not None:
+            runtime.checkpoint_interrupt()
+        return 130
     except (
         StateCorruptionError,
         StateStoreError,

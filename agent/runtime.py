@@ -173,6 +173,11 @@ from .orchestration import (
     evidence_novelty,
 )
 from .repository_index import OllamaEmbeddingProvider, RepositoryIndex
+from .reasoning import (
+    ReasoningCycleState,
+    RecoveryAttemptOutcome,
+    RecoveryAttemptV1,
+)
 from .diagnostics import ErrorSignature, FailureDomain, normalize_error_message
 from .version_control import GitProtectionManager, VersionControlError
 from .local_provider import (
@@ -633,11 +638,19 @@ class AgentRuntime:
                         **dict(progress),
                     )
 
-                self.repository_index.update_all(
-                    max_files=self.config.repository_index_warmup_files,
-                    on_progress=report_repository_progress,
-                )
-                self.store.sync_repository_index(self.workspace, self.repository_index)
+                has_indexable_files = self.repository_index.has_indexable_files()
+                if has_indexable_files:
+                    self.repository_index.update_all(
+                        max_files=self.config.repository_index_warmup_files,
+                        on_progress=report_repository_progress,
+                    )
+                    self.store.sync_repository_index(self.workspace, self.repository_index)
+                elif self.repository_index.entries:
+                    # Project files may have been removed since a saved cache
+                    # was written. Reconcile it silently; an empty project must
+                    # not display a fake indexing workflow.
+                    self.repository_index.update_all(max_files=None)
+                    self.store.sync_repository_index(self.workspace, self.repository_index)
             except (OSError, UnicodeError, ValueError) as exc:
                 self.repository_index_warmup_error = f"{type(exc).__name__}: {exc}"
         try:
@@ -665,6 +678,18 @@ class AgentRuntime:
             if not self._foreign_execution_owner_live:
                 self._persist_runtime_snapshot()
                 self._recover_legacy_false_action_completion()
+        try:
+            current_session_state = dict(
+                self.store.get_workflow_session(self.session_id).get("state") or {}
+            )
+            current_model_use = current_session_state.get("model_use")
+            if not isinstance(current_model_use, Mapping) or (
+                str(current_model_use.get("provider") or "") != self.provider_name
+                or str(current_model_use.get("model") or "") != self.model_name
+            ):
+                self._record_model_use_state("selected", force_new_selection=True)
+        except Exception:
+            pass
         self._chat_conversation = [dict(item) for item in self.store.list_chat_messages(self.session_id)]
         tools.register_artifact_provider(self.workspace, self.store.get_chat_artifact)
         tools.register_vision_evaluator(self.workspace, self._evaluate_images_with_provider)
@@ -704,43 +729,118 @@ class AgentRuntime:
             )
             goal = self.store.load_active_goal(self.session_id)
             if goal and goal.status == GoalStatus.RECOVERING:
-                uncertain_sets = list(goal.metadata.get("goal_change_sets", ()))
-                for action_id in recovery.action_ids:
-                    uncertain_sets.append({
-                        "id": f"goal-changeset-uncertain-{action_id}",
-                        "version": 1,
-                        "responsible_agent": "interrupted-runtime",
-                        "parent_task": None,
-                        "changed_files": [],
-                        "pre_hashes": {},
-                        "post_hashes": {},
-                        "diff": "",
-                        "tool_action_ids": [action_id],
-                        "review_status": "uncertain",
-                        "integration_status": "uncertain",
-                        "mutation_sequence": goal.metadata.get("mutation_sequence", 0),
-                    })
-                if uncertain_sets:
+                recovered_action_rows = {
+                    str(item.get("id")): item
+                    for item in self.store.list_actions(goal.id)
+                    if str(item.get("id")) in set(recovery.action_ids)
+                }
+                unsafe_action_ids = {
+                    action_id
+                    for action_id, item in recovered_action_rows.items()
+                    if bool(item.get("mutating"))
+                }
+                safely_recomputable = bool(
+                    not recovery.delegation_ids and not unsafe_action_ids
+                )
+                if safely_recomputable:
+                    for action_id, item in recovered_action_rows.items():
+                        if str(item.get("status")) != "uncertain":
+                            continue
+                        self.store.resolve_action(
+                            action_id,
+                            "not_run",
+                            (
+                                "Interrupted read-only action was abandoned with its process; "
+                                "the durable checkpoint may recompute it without replaying a mutation."
+                            ),
+                            actor="startup-recovery",
+                        )
+                    resume_status = (
+                        GoalStatus.RUNNING.value
+                        if goal.active_plan_revision is not None
+                        else GoalStatus.DISCOVERING.value
+                    )
+                    retry_not_before = time.time() + 5
                     self.store.update_goal_metadata(
                         goal.id,
-                        goal_change_sets=uncertain_sets,
-                        convergence_state="reverifying",
-                        latest_evaluation_stale=True,
+                        waiting_question="",
+                        waiting_on="recovery",
+                        resume_status=resume_status,
+                        retry_reason=(
+                            "Application closed during side-effect-free work; resume from "
+                            "the last accepted checkpoint without replaying completed work."
+                        ),
+                        retry_after_ms=5_000,
+                        retry_not_before=retry_not_before,
+                        auto_retryable=True,
+                        harness_recovery={
+                            "state": "recovering",
+                            "stage": (
+                                "execution"
+                                if goal.active_plan_revision is not None
+                                else "planning"
+                            ),
+                            "attempt": 1,
+                            "model": self.model_name,
+                            "reason": "application closed during side-effect-free work",
+                            "retry_not_before": retry_not_before,
+                            "recovery_disposition": "retry_same_stage",
+                            "auto_resumable": True,
+                            "workspace_mutated": False,
+                        },
                     )
-                resume_status = (
-                    GoalStatus.RUNNING.value
-                    if goal.active_plan_revision is not None
-                    else GoalStatus.DISCOVERING.value
-                )
-                self.store.update_goal_metadata(
-                    goal.id,
-                    waiting_question=(
-                        "The previous run stopped during work. Inspect uncertain tasks/actions, "
-                        "then use /resume when their real state is known."
-                    ),
-                    resume_status=resume_status,
-                )
-                self.store.transition_goal(goal.id, GoalStatus.PAUSED, reason="crash recovery requires user inspection")
+                    self.events.publish(
+                        "checkpoint",
+                        "Side-effect-free checkpoint restored; automatic continuation is scheduled.",
+                        stage=(
+                            "execution"
+                            if goal.active_plan_revision is not None
+                            else "planning"
+                        ),
+                        attempt=1,
+                        model=self.model_name,
+                        retry_not_before=retry_not_before,
+                        continues=True,
+                        workspace_mutated=False,
+                    )
+                if not safely_recomputable:
+                    uncertain_sets = list(goal.metadata.get("goal_change_sets", ()))
+                    for action_id in recovery.action_ids:
+                        uncertain_sets.append({
+                            "id": f"goal-changeset-uncertain-{action_id}",
+                            "version": 1,
+                            "responsible_agent": "interrupted-runtime",
+                            "parent_task": None,
+                            "changed_files": [],
+                            "pre_hashes": {},
+                            "post_hashes": {},
+                            "diff": "",
+                            "tool_action_ids": [action_id],
+                            "review_status": "uncertain",
+                            "integration_status": "uncertain",
+                            "mutation_sequence": goal.metadata.get("mutation_sequence", 0),
+                        })
+                    if uncertain_sets:
+                        self.store.update_goal_metadata(
+                            goal.id,
+                            goal_change_sets=uncertain_sets,
+                            convergence_state="reverifying",
+                            latest_evaluation_stale=True,
+                        )
+                    resume_status = (
+                        GoalStatus.RUNNING.value
+                        if goal.active_plan_revision is not None
+                        else GoalStatus.DISCOVERING.value
+                    )
+                    self.store.update_goal_metadata(
+                        goal.id,
+                        waiting_question=(
+                            "The previous run stopped during work. Inspect uncertain tasks/actions, "
+                            "then use /resume when their real state is known."
+                        ),
+                        resume_status=resume_status,
+                    )
+                    self.store.transition_goal(goal.id, GoalStatus.PAUSED, reason="crash recovery requires user inspection")
 
         ultra_recovery = (
             None
@@ -789,15 +889,18 @@ class AgentRuntime:
             if recovered_goal is not None:
                 self.store.update_goal_metadata(
                     recovered_goal.id,
-                    waiting_question=(
+                    waiting_question="",
+                    retry_reason=(
                         "Interrupted read-only/component-package work was safely reset to its "
-                        "durable checkpoint; use /resume to continue."
+                        "durable checkpoint and will continue automatically."
                     ),
+                    waiting_on="recovery",
+                    resume_action="",
                     resume_status=GoalStatus.RUNNING.value,
                 )
             self.events.publish(
                 "recovery",
-                "Read-only ULTRA uncertainty was reconciled automatically; no workspace write was replayed.",
+                "Read-only ULTRA uncertainty was reconciled and queued for automatic continuation; no workspace write was replayed.",
                 entities=list(auto_reconciled),
             )
 
@@ -809,15 +912,15 @@ class AgentRuntime:
         if terminal_ultra_failure is not None:
             self.events.publish(
                 "recovery",
-                "A terminal ULTRA failure was restored as an actionable retry checkpoint.",
+                "A terminal ULTRA failure was restored as an automatic recovery checkpoint.",
                 goal_id=terminal_ultra_failure[0],
                 run_id=terminal_ultra_failure[1],
                 mutation_replayed=False,
             )
 
-        # Planning/review phases are model-call transients. A process can stop
-        # there without an action row, so normalize them to an explicit paused
-        # checkpoint instead of leaving a non-runnable goal stranded.
+        # A process restart restores state, not ownership. Side-effect-free
+        # phases become durable Recovering checkpoints; the per-session lease
+        # still prevents an older and newer process from running concurrently.
         goal = self.store.load_active_goal(self.session_id)
         if not self._foreign_execution_owner_live and goal and goal.status in {
             GoalStatus.DISCOVERING,
@@ -830,15 +933,46 @@ class AgentRuntime:
                 if goal.status in {GoalStatus.DISCOVERING, GoalStatus.REVISING}
                 else GoalStatus.RUNNING.value
             )
+            interrupted_stage = goal.status.value
             self.store.update_goal_metadata(
                 goal.id,
                 resume_status=resume_status,
-                waiting_question=(
-                    "The previous process stopped during planning/review. Use /resume to restart "
-                    "that phase from durable goal and evidence state."
+                waiting_question="",
+                waiting_on="recovery",
+                retry_reason=(
+                    "The previous process stopped during a read-only planning/review "
+                    "phase; the same accepted checkpoint will continue automatically."
                 ),
+                retry_after_ms=5_000,
+                retry_not_before=time.time() + 5,
+                auto_retryable=True,
+                harness_recovery={
+                    "state": "recovering",
+                    "stage": interrupted_stage,
+                    "attempt": 1,
+                    "model": self.model_name,
+                    "reason": "application closed during a read-only workflow phase",
+                    "retry_not_before": time.time() + 5,
+                    "recovery_disposition": "retry_same_stage",
+                    "auto_resumable": True,
+                    "workspace_mutated": False,
+                },
             )
-            self.store.transition_goal(goal.id, GoalStatus.PAUSED, reason="transient phase interrupted")
+            self.store.transition_goal(
+                goal.id,
+                GoalStatus.RECOVERING,
+                reason="read-only transient phase restored for automatic continuation",
+            )
+            self.events.publish(
+                "checkpoint",
+                "Read-only workflow phase restored for automatic continuation.",
+                stage=interrupted_stage,
+                attempt=1,
+                model=self.model_name,
+                retry_not_before=time.time() + 5,
+                continues=True,
+                workspace_mutated=False,
+            )
 
         # Schema-v1 plans did not bind approval to workspace applicability.
         # Never silently grandfather an active implementation plan into the
@@ -1133,6 +1267,105 @@ class AgentRuntime:
             }
 
         self.store.mutate_workflow_session(self.session_id, reduce_session)
+
+    def _record_model_use_state(
+        self,
+        state: str,
+        *,
+        actor: str = "",
+        logical_request_id: str = "",
+        physical_request_id: str = "",
+        physical_attempt: int = 0,
+        error: str = "",
+        force_new_selection: bool = False,
+    ) -> None:
+        """Persist whether a selected model was actually called successfully.
+
+        Model selection is configuration, not provider-use evidence. Keep the
+        two facts separate so a later schema rejection cannot be mislabeled as
+        a load/transport failure, and so a failed first request cannot be
+        reported as if the selected model had already answered.
+        """
+
+        normalized_state = str(state or "selected").strip().casefold()
+        provider_name = str(self.provider_name or "")
+        model_name = str(self.model_name or "")
+        now = time.time()
+
+        def reduce_session(current: dict[str, Any]) -> Mapping[str, Any]:
+            session_state = dict(current.get("state") or {})
+            previous_raw = session_state.get("model_use")
+            previous = (
+                dict(previous_raw) if isinstance(previous_raw, Mapping) else {}
+            )
+            same_selection = bool(
+                str(previous.get("provider") or "") == provider_name
+                and str(previous.get("model") or "") == model_name
+            )
+            if force_new_selection or not same_selection:
+                previous = {}
+            successful_responses = int(previous.get("successful_responses") or 0)
+            failed_requests = int(previous.get("failed_requests") or 0)
+            same_physical_outcome = bool(
+                physical_request_id
+                and str(previous.get("physical_request_id") or "")
+                == str(physical_request_id)
+                and str(previous.get("state") or "") == normalized_state
+            )
+            if normalized_state == "response_received" and not same_physical_outcome:
+                successful_responses += 1
+            elif normalized_state == "request_failed" and not same_physical_outcome:
+                failed_requests += 1
+            model_use = {
+                "provider": provider_name,
+                "model": model_name,
+                "state": normalized_state,
+                "selected": True,
+                "has_successful_response": successful_responses > 0,
+                "successful_responses": successful_responses,
+                "failed_requests": failed_requests,
+                "actor": str(actor or previous.get("actor") or ""),
+                "logical_request_id": str(
+                    logical_request_id
+                    or previous.get("logical_request_id")
+                    or ""
+                ),
+                "physical_request_id": str(
+                    physical_request_id
+                    or previous.get("physical_request_id")
+                    or ""
+                ),
+                "physical_attempt": max(
+                    0,
+                    int(
+                        physical_attempt
+                        or previous.get("physical_attempt")
+                        or 0
+                    ),
+                ),
+                "last_error": (
+                    redact_text(str(error), 1_000)
+                    if error
+                    else ""
+                    if normalized_state == "response_received"
+                    else str(previous.get("last_error") or "")
+                ),
+                "selected_at": float(previous.get("selected_at") or now),
+                "updated_at": now,
+            }
+            if normalized_state == "response_received":
+                model_use["last_success_at"] = now
+            elif previous.get("last_success_at") is not None:
+                model_use["last_success_at"] = previous["last_success_at"]
+            session_state["model_use"] = model_use
+            return {"state": session_state}
+
+        try:
+            self.store.mutate_workflow_session(self.session_id, reduce_session)
+        except Exception:
+            # Provider execution must never fail because observational state is
+            # briefly locked or a legacy session envelope cannot be upgraded.
+            pass
 
     def _publish_visible_activity(
         self,
@@ -1570,13 +1803,21 @@ class AgentRuntime:
             else {}
         )
         try:
-            lease_active = (
+            durable_lease_active = (
                 str(execution_lease.get("lease_state") or "").casefold()
                 == "active"
                 and float(execution_lease.get("expires_at") or 0.0) > time.time()
             )
         except (TypeError, ValueError):
-            lease_active = False
+            durable_lease_active = False
+        # Provider/vision calls can legitimately outlive the durable heartbeat
+        # interval.  The in-process Ultra future is stronger evidence than an
+        # expired timestamp, so never project a live worker as paused merely
+        # because it is waiting on a long local-model response.
+        in_memory_ultra_active = bool(
+            self.ultra_session is not None and self.ultra_session.running
+        )
+        lease_active = bool(durable_lease_active or in_memory_ultra_active)
         active_actor = ""
         active_step = 0
         last_tool = ""
@@ -1600,6 +1841,12 @@ class AgentRuntime:
                 GoalStatus.CANCELLED: "completed",
             }
             phase = phase_by_status.get(goal.status, str(goal.status.value))
+            exhausted_recovery = bool(
+                goal.status is GoalStatus.RECOVERING
+                and not bool(goal.metadata.get("auto_retryable"))
+            )
+            if exhausted_recovery:
+                phase = "paused"
             # A live execution lease is stronger than a stale blocked/paused
             # projection.  Never tell the user that work is blocked while a
             # worker still owns the current mutation boundary.
@@ -1610,16 +1857,15 @@ class AgentRuntime:
                 phase = "working"
             is_boundary = goal.status in {
                 GoalStatus.PAUSED,
-                GoalStatus.RECOVERING,
                 GoalStatus.BLOCKED,
-            }
+            } or exhausted_recovery
             reason = (
                 str(
                     goal.metadata.get("waiting_question")
                     or goal.metadata.get("retry_reason")
                     or ""
                 )
-                if is_boundary
+                if is_boundary or goal.status is GoalStatus.RECOVERING
                 else ""
             )
             if lease_active and goal.status in {
@@ -1733,7 +1979,7 @@ class AgentRuntime:
             if pending_status == "awaiting_provider":
                 phase = "retrying"
                 waiting_on = "provider"
-                resume_action = "Retry"
+                resume_action = ""
             elif pending_status == "needs_evidence":
                 phase = "paused"
                 waiting_on = "evidence"
@@ -1844,7 +2090,7 @@ class AgentRuntime:
                                 payload.get("result")
                                 or "The last tool failed; the coordinator is repairing it."
                             )
-                            resume_action = "Retry"
+                            resume_action = ""
                 last_tool = last_tool or str(payload.get("tool") or payload.get("last_tool") or "")
                 if not waiting_on:
                     waiting_on = str(payload.get("waiting_on") or "")
@@ -1942,7 +2188,7 @@ class AgentRuntime:
                 if local_runner and provider_state == "network_unavailable" and stale_network_wording
                 else stored_reason or default_boundary_reason
             )
-            resume_action = "Retry"
+            resume_action = ""
         # A reviewable change set is a durable user boundary even when the
         # underlying Ultra run and goal rows are still RUNNING.  Project it
         # from the same store as the Web review badge so the terminal, header,
@@ -2197,11 +2443,76 @@ class AgentRuntime:
         )
 
     def _update_execution_lease(self, *, stage: str, action_id: str = "", state: str = "active") -> None:
-        """Persist a cooperative worker lease in session JSON (no migration)."""
+        """Persist the v18 execution lease and mirror it for older projections."""
 
         now = time.time()
         fallback_goal = self.active_goal()
         fallback_goal_id = fallback_goal.id if fallback_goal is not None else None
+        expires_at = now + max(
+            30.0, float(self.config.activity_heartbeat_seconds) * 8.0
+        )
+        durable = self.store.get_workflow_execution_lease(self.session_id)
+        resume_metadata = {
+            "goal_status": (
+                fallback_goal.status.value if fallback_goal is not None else "idle"
+            ),
+            "plan_revision": (
+                fallback_goal.active_plan_revision if fallback_goal is not None else None
+            ),
+            "mutation_sequence": int(
+                (fallback_goal.metadata if fallback_goal is not None else {}).get(
+                    "mutation_sequence", 0
+                )
+                or 0
+            ),
+        }
+        if state == "active":
+            if durable is not None and str(durable.get("worker_id") or "") == self._worker_id:
+                lease_updated = self.store.renew_workflow_execution_lease(
+                    session_id=self.session_id,
+                    owner_id=self._worker_id,
+                    goal_id=fallback_goal_id,
+                    stage=stage,
+                    action_id=action_id,
+                    heartbeat_at=now,
+                    expires_at=expires_at,
+                    resume_metadata=resume_metadata,
+                )
+            else:
+                durable_pid = int((durable or {}).get("process_id") or 0)
+                durable_host = str((durable or {}).get("host") or "")
+                verified_dead_owner = bool(
+                    durable is not None
+                    and durable_pid > 0
+                    and (not durable_host or durable_host == platform.node())
+                    and not self._process_is_alive(durable_pid)
+                )
+                lease_updated = self.store.claim_workflow_execution_lease(
+                    session_id=self.session_id,
+                    owner_id=self._worker_id,
+                    process_id=os.getpid(),
+                    host=platform.node(),
+                    goal_id=fallback_goal_id,
+                    stage=stage,
+                    action_id=action_id,
+                    heartbeat_at=now,
+                    expires_at=expires_at,
+                    resume_metadata=resume_metadata,
+                    allow_unexpired_takeover=verified_dead_owner,
+                )
+            if not lease_updated:
+                raise WorkflowSessionConflictError(
+                    "another worker owns the durable workflow execution lease"
+                )
+        else:
+            self.store.release_workflow_execution_lease(
+                session_id=self.session_id,
+                owner_id=self._worker_id,
+                stage=stage,
+                lease_state=state,
+                heartbeat_at=now,
+                resume_metadata=resume_metadata,
+            )
         lease_holder: dict[str, Any] = {}
 
         def reduce_session(current: dict[str, Any]) -> Mapping[str, Any]:
@@ -2217,7 +2528,7 @@ class AgentRuntime:
                 "action_id": str(action_id),
                 "heartbeat_at": now,
                 "lease_state": str(state),
-                "expires_at": now + max(30.0, float(self.config.activity_heartbeat_seconds) * 8.0),
+                "expires_at": expires_at if state == "active" else now,
             })
             current_state["execution_lease"] = lease
             current_state["heartbeat_at"] = now
@@ -2244,8 +2555,12 @@ class AgentRuntime:
     def _live_foreign_execution_lease(self) -> Mapping[str, Any] | None:
         """Return a live mutation owner without changing its durable state."""
 
-        session = self.store.get_workflow_session(self.session_id)
-        existing = dict((session.get("state") or {}).get("execution_lease") or {})
+        durable = self.store.get_workflow_execution_lease(self.session_id)
+        if durable is not None:
+            existing = dict(durable)
+        else:
+            session = self.store.get_workflow_session(self.session_id)
+            existing = dict((session.get("state") or {}).get("execution_lease") or {})
         now = time.time()
         owner = str(existing.get("worker_id") or "")
         expires = float(existing.get("expires_at") or 0.0)
@@ -2383,7 +2698,7 @@ class AgentRuntime:
 
     @property
     def interaction_mode(self) -> InteractionModeV2:
-        session = self.store.get_workflow_session(self.session_id)
+        session = self._ensure_workflow_session()
         state = dict(session.get("state") or {})
         explicit = state.get("interaction_mode")
         if explicit:
@@ -2442,7 +2757,6 @@ class AgentRuntime:
             GoalStatus.RUNNING,
             GoalStatus.VERIFYING,
             GoalStatus.REVIEWING,
-            GoalStatus.RECOVERING,
         }:
             raise RuntimeStateError("model switching is allowed only at a safe checkpoint")
         incoming_envelope = self._capability_envelope_for(provider, descriptor)
@@ -2483,6 +2797,15 @@ class AgentRuntime:
                 )
         self.provider = provider
         self.model_descriptor = descriptor
+        self._record_model_use_state("selected", force_new_selection=True)
+        self._publish_visible_activity(
+            "model.selected",
+            f"Selected {descriptor.provider}/{descriptor.model}; provider use is not verified yet.",
+            provider=descriptor.provider,
+            model=descriptor.model,
+            execution_class=descriptor.execution_class.value,
+            usage_verified=False,
+        )
         # A model switch is a durable attempt boundary.  Update the pending
         # semantic turn in the same transaction path as all other workflow
         # state so a stale provider/capability envelope cannot survive into
@@ -2574,6 +2897,81 @@ class AgentRuntime:
                 )
         self._persist_runtime_snapshot()
 
+    def local_continuation_eligibility(self) -> Mapping[str, Any]:
+        """Return the durable conditions for an explicit cloud-to-local override."""
+
+        goal = self.active_goal()
+        reasons: list[str] = []
+        if str(self.execution_class).casefold() != "cloud":
+            reasons.append("the active provider is not a cloud recovery")
+        if goal is None:
+            reasons.append("there is no active workflow")
+            return {"eligible": False, "reasons": reasons}
+        if goal.status is not GoalStatus.RECOVERING:
+            reasons.append("the workflow has not exhausted automatic cloud recovery")
+        if self.store.get_accepted_plan(goal.id) is None:
+            reasons.append("there is no accepted plan whose scope and quality gates can be preserved")
+        recovery = dict(goal.metadata.get("provider_recovery") or {})
+        if not bool(recovery.get("cloud_pool_exhausted")):
+            reasons.append("compatible cloud models have not all been exhausted")
+        strategy = str(goal.metadata.get("recovery_strategy") or "")
+        if strategy != "await_cloud_or_harness_state_change":
+            reasons.append("distinct repair strategies remain available")
+        checkpoint_fingerprint = str(
+            goal.metadata.get("recovery_checkpoint_fingerprint") or ""
+        )
+        attempts = tuple(
+            item
+            for item in self.store.list_recovery_attempts(self.session_id, limit=500)
+            if not checkpoint_fingerprint
+            or item.checkpoint_fingerprint == checkpoint_fingerprint
+        )
+        tried_strategies = {item.strategy for item in attempts}
+        required_strategies = {
+            "repair_packet_from_exact_error",
+            "rebuild_compact_packet_from_checkpoint",
+            "compatible_cloud_model_failover",
+        }
+        recovery_kind = str(goal.metadata.get("recovery_kind") or "")
+        if recovery_kind == "quality":
+            required_strategies = {
+                "replan_from_failure_evidence",
+                "alternate_hypothesis_and_verification",
+                "compatible_cloud_model_failover",
+            }
+        elif recovery_kind in {"verification", "verification_repeat"}:
+            required_strategies = {
+                "alternate_independent_verification",
+                "compatible_cloud_model_failover",
+            }
+            if recovery_kind == "verification":
+                required_strategies.add("repair_verification_packet")
+        elif recovery_kind == "checkpoint":
+            required_strategies = {
+                "restore_exact_saved_checkpoint",
+                "rebuild_compact_packet_from_checkpoint",
+                "compatible_cloud_model_failover",
+            }
+        missing = sorted(required_strategies - tried_strategies)
+        if missing:
+            reasons.append("untried recovery strategies: " + ", ".join(missing))
+        uncertain_actions = tuple(
+            item
+            for item in self.store.list_actions(goal.id)
+            if str(item.get("status") or "").casefold() == "uncertain"
+        )
+        if uncertain_actions:
+            reasons.append("workspace writes or commands remain uncertain")
+        return {
+            "eligible": not reasons,
+            "reasons": reasons,
+            "checkpoint_fingerprint": checkpoint_fingerprint,
+            "tried_strategies": sorted(tried_strategies),
+            "cloud_models_tried": list(
+                goal.metadata.get("recovery_models_tried") or ()
+            ),
+        }
+
     def continue_with_local_model(
         self,
         provider: Any,
@@ -2594,6 +2992,13 @@ class AgentRuntime:
             raise RuntimeStateError("the selected local model must support tools")
 
         goal = self.active_goal()
+        if str(self.execution_class).casefold() == "cloud":
+            eligibility = self.local_continuation_eligibility()
+            if not bool(eligibility.get("eligible")):
+                raise RuntimeStateError(
+                    "local continuation is not available yet: "
+                    + "; ".join(str(item) for item in eligibility.get("reasons", ()))
+                )
         incoming = self._capability_envelope_for(provider, descriptor)
         previous = self.model_capability_envelope()
         accepted_plan = self.store.get_accepted_plan(goal.id) if goal is not None else None
@@ -2904,17 +3309,43 @@ class AgentRuntime:
             raise RuntimeStateError("there is no unfinished Ultra foundation to retry")
         if goal.active_plan_revision is not None:
             raise RuntimeStateError("the Ultra foundation already has a durable plan")
-        if goal.status not in {GoalStatus.DISCOVERING, GoalStatus.PAUSED}:
+        if goal.status not in {
+            GoalStatus.DISCOVERING,
+            GoalStatus.PAUSED,
+            GoalStatus.RECOVERING,
+        }:
             raise RuntimeStateError(
                 f"cannot retry the Ultra foundation while goal is {goal.status.value}"
             )
         if self.ultra_session is not None and self.ultra_session.running:
             raise RuntimeStateError("pause ULTRA before retrying its foundation")
-        if goal.status is GoalStatus.PAUSED:
+        run = self.active_ultra_run()
+        engine_metadata = (
+            dict(run.config.get("engine_metadata") or {})
+            if run is not None
+            and isinstance(getattr(run, "config", {}).get("engine_metadata"), Mapping)
+            else {}
+        )
+        foundation_checkpoint = (
+            dict(engine_metadata.get("foundation_checkpoint") or {})
+            if isinstance(engine_metadata.get("foundation_checkpoint"), Mapping)
+            else {}
+        )
+        targeted_master_plan_retry = (
+            run is not None
+            and str(foundation_checkpoint.get("stage") or "") == "master_plan"
+            and bool(engine_metadata.get("accepted_goal_spec"))
+            and bool(engine_metadata.get("accepted_architecture"))
+        )
+        if goal.status in {GoalStatus.PAUSED, GoalStatus.RECOVERING}:
             self.store.transition_goal(
                 goal.id,
                 GoalStatus.DISCOVERING,
-                reason="retrying unified Ultra planning",
+                reason=(
+                    "retrying saved ULTRA master-plan checkpoint"
+                    if targeted_master_plan_retry
+                    else "retrying unified Ultra planning"
+                ),
             )
         if self.model_descriptor is None or self.permission_adapter is None:
             self.events.publish(
@@ -2926,6 +3357,16 @@ class AgentRuntime:
                 "Retry the repository-grounded plan using Ultra reasoning depth."
             )
         self.ultra_session = self._make_ultra_session()
+        if targeted_master_plan_retry:
+            self.events.publish(
+                "ultra.master_plan_checkpoint_retry",
+                "Retrying only the saved master-plan stage from the accepted foundation.",
+                goal_id=goal.id,
+                run_id=run.id,
+                source_run_id=run.id,
+                auto_resumable=True,
+            )
+            return self.ultra_session.restore(run.id)
         self.events.publish(
             "ultra.foundation_retry",
             "Retrying the saved ULTRA foundation with a clean model request.",
@@ -3198,6 +3639,29 @@ class AgentRuntime:
 
     def _intake_repository_facts(self, query: str) -> tuple[str, ...]:
         """Return a small provenance-bearing slice before asking the user."""
+
+        if not self.repository_index.entries and not self.repository_index.has_indexable_files():
+            facts: list[str] = []
+            if self._global_memory_enabled:
+                for lesson in self.global_lessons.search(query, limit=4):
+                    self._used_global_lesson_ids.add(lesson.id)
+                    facts.append(
+                        "Cross-run learned lesson: "
+                        f"{lesson.title} — {lesson.content} (confidence={lesson.confidence:.2f})"
+                    )
+            self._publish_activity_step(
+                "Empty project confirmed · source indexing skipped",
+                source_kind="HARNESS",
+                actor="semantic-router",
+                phase="retrieving_context",
+                state="completed",
+                operation="Using the inspected empty workspace as the repository fact",
+                detail="No source or project manifest file exists yet.",
+                completed=0,
+                total=0,
+                waiting_on="harness",
+            )
+            return tuple(facts)
 
         self._publish_activity_step(
             "Finding the project files relevant to this request",
@@ -3672,11 +4136,24 @@ class AgentRuntime:
             )
         return result
 
-    def route_input(self, text: str) -> tuple[RouteDecisionV1, Any]:
+    def route_input(
+        self,
+        text: str,
+        *,
+        user_message: Mapping[str, Any] | None = None,
+    ) -> tuple[RouteDecisionV1, Any]:
         """Route idle plain text using one durable model-authored preflight."""
 
-        mode = self.store.get_workflow_session(self.session_id)["session_mode"]
-        semantic_turn, semantic = self._semantic_preflight(text, requested_mode=mode)
+        # The journal is authoritative, but the lightweight presentation
+        # envelope can be absent when a freshly launched project is opened
+        # from another UI process.  Idle input must recover that envelope at
+        # the route boundary so terminal and Web submissions behave the same.
+        mode = self._ensure_workflow_session()["session_mode"]
+        semantic_turn, semantic = self._semantic_preflight(
+            text,
+            requested_mode=mode,
+            user_message=user_message,
+        )
         decision = RouteDecisionV1(
             semantic.route,
             semantic.interpretation,
@@ -3842,6 +4319,95 @@ class AgentRuntime:
             return active
         runs = self.store.list_ultra_runs(goal.id)
         return runs[-1] if runs else None
+
+    def _select_approved_ultra_resume_run(
+        self,
+        goal: Goal,
+        current: Any | None,
+    ) -> Any | None:
+        """Prefer an approved durable graph when a failed repair run has no plan.
+
+        A quality-repair attempt can create a newer ULTRA run before its
+        approval-bound master plan is durable.  The legacy Goal/Plan projection
+        may still point at an already approved revision.  Resuming the newer
+        pre-approval run then fails with ``no pending master plan`` even though
+        the approved execution graph is recoverable.  Switch the durable
+        pointer to that graph before restore; no provider call or workspace
+        mutation is replayed by this reconciliation.
+        """
+
+        active_revision = goal.active_plan_revision
+        if current is None or active_revision is None:
+            return current
+        current_id = str(getattr(current, "id", ""))
+        if (
+            bool(getattr(current, "master_approved", False))
+            and getattr(current, "plan_revision", None) == active_revision
+            and getattr(current, "goal_spec", None) is not None
+            and getattr(current, "architecture_spec", None) is not None
+        ):
+            return current
+        candidates = tuple(
+            item
+            for item in self.store.list_ultra_runs(goal.id)
+            if str(getattr(item, "id", "")) != current_id
+            and bool(getattr(item, "master_approved", False))
+            and getattr(item, "plan_revision", None) == active_revision
+            and getattr(item, "goal_spec", None) is not None
+            and getattr(item, "architecture_spec", None) is not None
+        )
+        if not candidates:
+            return current
+        selected = max(
+            candidates,
+            key=lambda item: getattr(item, "updated_at", getattr(item, "created_at", 0)),
+        )
+        selected_id = str(getattr(selected, "id", ""))
+        if not selected_id:
+            return current
+        self.store.update_goal_metadata(goal.id, ultra_run_id=selected_id)
+        if current_id and current_id != selected_id:
+            try:
+                from .ultra_models import UltraRunStatus
+
+                self.store.update_ultra_run(
+                    current_id,
+                    status=UltraRunStatus.BLOCKED,
+                    error=(
+                        "superseded by resume of the approved durable ULTRA graph; "
+                        "no mutation was replayed"
+                    ),
+                )
+            except (NotFoundError, StateStoreError):
+                # A concurrent recovery worker may already have closed the
+                # failed run.  The selected approved graph remains authoritative.
+                pass
+        self.events.publish(
+            "ultra.resume_approved_run_selected",
+            "Resuming the approved ULTRA graph instead of an incomplete repair run.",
+            goal_id=goal.id,
+            previous_run_id=current_id,
+            run_id=selected_id,
+            plan_revision=active_revision,
+            mutation_replayed=False,
+        )
+        return selected
+
+    def _complete_pending_semantic_after_ultra_resume(self) -> None:
+        """Close the stale provider retry receipt after ULTRA is running again."""
+
+        try:
+            state = self.store.get_workflow_session(self.session_id).get("state", {})
+            pending = state.get("pending_semantic_turn")
+            turn_id = str(pending.get("turn_id") or "") if isinstance(pending, Mapping) else ""
+            if turn_id:
+                self._complete_semantic_turn(
+                    turn_id,
+                    result_status="resumed_saved_ultra_execution",
+                )
+        except (StateStoreError, WorkflowSessionConflictError):
+            # Another controller may have reconciled the same receipt already.
+            return
 
     def ultra_questions(self) -> tuple[Mapping[str, Any], ...]:
         if self.ultra_session is not None:
@@ -4090,6 +4656,86 @@ class AgentRuntime:
             + "\n- ".join(compact or ("the previous candidate failed its durable quality gate",))
         )
 
+    @staticmethod
+    def _is_provider_capacity_failure(value: Any) -> bool:
+        """Recognize persisted provider failures after the original exception is gone."""
+
+        text = " ".join(str(value or "").casefold().split())
+        return any(
+            marker in text
+            for marker in (
+                "providerrequesterror",
+                "provider unavailable",
+                "request rejected http 429",
+                "http 429",
+                "too many requests",
+                "rate limit",
+                "usage limit",
+                "quota exhausted",
+                "quota exceeded",
+                "session limit",
+            )
+        )
+
+    def _schedule_unsuccessful_ultra_recovery(self, result: Any, goal: Goal) -> Goal:
+        """Give an unsuccessful Ultra result a real scheduler-owned checkpoint.
+
+        Ultra persists individual agent failures before it finalizes the Goal.  At
+        that point the typed provider exception may no longer be on the caller's
+        stack, so classify the latest durable agent error instead of leaving the
+        contradictory ``BLOCKED + auto_retryable`` state stranded forever.
+        """
+
+        run_id = str(getattr(getattr(result, "run", None), "id", "") or "")
+        failures: list[Any] = []
+        if run_id:
+            try:
+                failures = [
+                    item
+                    for item in self.store.list_agent_runs(run_id)
+                    if str(getattr(getattr(item, "status", None), "value", "")).casefold()
+                    == "failed"
+                    and str(getattr(item, "error", "") or "").strip()
+                ]
+            except StateStoreError:
+                failures = []
+        latest = max(
+            failures,
+            key=lambda item: str(getattr(item, "updated_at", "") or ""),
+            default=None,
+        )
+        latest_error = str(getattr(latest, "error", "") or "").strip()
+        if self._is_provider_capacity_failure(latest_error):
+            updated, _automatic = self._schedule_provider_retry(
+                goal,
+                latest_error,
+            )
+            self.events.publish(
+                "ultra.provider_recovery_scheduled",
+                "The provider stopped an Ultra branch; the saved checkpoint will retry after backoff.",
+                goal_id=goal.id,
+                run_id=run_id,
+                retry_not_before=updated.metadata.get("retry_not_before"),
+                continues=True,
+            )
+            return updated
+
+        reason = latest_error or self._ultra_quality_feedback(result)
+        updated = self._schedule_goal_retry(
+            goal,
+            reason,
+            recovery_kind="provider_or_contract",
+        )
+        self.events.publish(
+            "ultra.branch_recovery_scheduled",
+            "The failed Ultra branch was routed to the next bounded recovery strategy.",
+            goal_id=goal.id,
+            run_id=run_id,
+            retry_not_before=updated.metadata.get("retry_not_before"),
+            continues=bool(updated.metadata.get("auto_retryable")),
+        )
+        return updated
+
     def converge_ultra(self) -> Any:
         """Keep quality-only Ultra revisions alive after the one user approval.
 
@@ -4118,8 +4764,21 @@ class AgentRuntime:
                 outcome and outcome.get("state") == "accepted"
             ):
                 return result
-            phase = str(getattr(getattr(result, "run", None), "phase", "")).casefold()
-            if "revision_required" not in phase:
+            ultra_run = getattr(result, "run", None)
+            phase = str(getattr(ultra_run, "phase", "")).casefold()
+            run_status = str(getattr(ultra_run, "status", "")).casefold()
+            revision_required = (
+                "revision_required" in phase or "revision_required" in run_status
+            )
+            if (
+                not revision_required
+                and goal.status is GoalStatus.BLOCKED
+                and bool(goal.metadata.get("auto_retryable"))
+                and not str(goal.metadata.get("waiting_question") or "").strip()
+            ):
+                self._schedule_unsuccessful_ultra_recovery(result, goal)
+                return result
+            if not revision_required:
                 return result
             if outcome and not bool(dict(outcome.get("contract") or {}).get("auto_converge", True)):
                 return result
@@ -4162,31 +4821,12 @@ class AgentRuntime:
                     else 0
                 )
                 retry_exhausted = same_retry and retry_attempts >= 1
-                if current.status is GoalStatus.REVISING:
-                    self.store.transition_goal(
-                        goal.id,
-                        GoalStatus.PAUSED,
-                        reason="verification owner is not candidate code",
-                    )
                 self.store.update_goal_metadata(
                     goal.id,
-                    waiting_question=(
-                        "The same saved verification failure was reproduced after its bounded "
-                        "retry. Another identical Retry is disabled; inspect the evidence or "
-                        "change the model before continuing. The accepted artifact was preserved."
-                        if retry_exhausted
-                        else
-                        "Automatic verification repair was exhausted without evidence of a "
-                        "candidate-code defect. Inspect or retry the saved verification boundary; "
-                        "the accepted artifact was preserved."
-                    ),
-                    waiting_on="verification",
-                    resume_action=(
-                        "inspect_verification"
-                        if retry_exhausted
-                        else "retry_verification"
-                    ),
-                    auto_retryable=False,
+                    waiting_question="",
+                    waiting_on="recovery",
+                    resume_action="",
+                    auto_retryable=True,
                     verification_blocker=dict(blocker),
                     verification_retry_state={
                         "failure_fingerprint": failure_fingerprint,
@@ -4195,9 +4835,21 @@ class AgentRuntime:
                         "last_outcome": "same_failure" if retry_exhausted else "available",
                     },
                 )
+                self._schedule_goal_retry(
+                    self.store.get_goal(goal.id),
+                    (
+                        "The same verification fingerprint recurred; an identical check is "
+                        "forbidden and the next attempt must use a different independent verifier."
+                        if retry_exhausted
+                        else "Verification failed outside candidate code; repair the verification packet."
+                    ),
+                    recovery_kind=(
+                        "verification_repeat" if retry_exhausted else "verification"
+                    ),
+                )
                 self.events.publish(
-                    "ultra.non_candidate_failure_boundary",
-                    "Verification failure was not routed into a product replan.",
+                    "ultra.non_candidate_failure_recovery",
+                    "Verification failure was routed to an alternate automatic verifier strategy.",
                     diagnostic=dict(blocker),
                     retry_attempts=retry_attempts,
                     retry_exhausted=retry_exhausted,
@@ -4227,26 +4879,25 @@ class AgentRuntime:
             )
             if revision_attempt > max_strategy_repetitions:
                 current = self.store.get_goal(goal.id)
-                if current.status is GoalStatus.REVISING:
-                    self.store.transition_goal(
-                        goal.id,
-                        GoalStatus.PAUSED,
-                        reason="automatic strategy repetition limit reached",
-                    )
                 self.store.update_goal_metadata(
                     goal.id,
-                    waiting_question=(
-                        "The same bounded quality strategy remained below target after "
-                        f"{max_strategy_repetitions} autonomous revision(s). The candidate and "
-                        "failure diagnostics were preserved; add guidance or retry the saved boundary."
+                    waiting_question="",
+                    waiting_on="recovery",
+                    resume_action="",
+                    auto_retryable=True,
+                )
+                self._schedule_goal_retry(
+                    self.store.get_goal(goal.id),
+                    (
+                        "The bounded quality strategy remained below target after "
+                        f"{max_strategy_repetitions} distinct revision(s); select an alternate "
+                        "hypothesis, verification strategy, or compatible cloud model."
                     ),
-                    waiting_on="diagnosis",
-                    resume_action="ultra_replan",
-                    auto_retryable=False,
+                    recovery_kind="quality",
                 )
                 self.events.publish(
                     "ultra.strategy_repetition_breaker",
-                    "Automatic plan thrashing was stopped at the outcome-contract limit.",
+                    "Repeated quality strategy was rejected and an alternate recovery was scheduled.",
                     attempts=prior_in_scope_revisions,
                     limit=max_strategy_repetitions,
                 )
@@ -4387,13 +5038,17 @@ class AgentRuntime:
                     GoalStatus.REVISING,
                     reason="ULTRA master-plan revision requested",
                 )
-            elif current.status in {GoalStatus.RUNNING, GoalStatus.BLOCKED}:
+            elif current.status in {
+                GoalStatus.RUNNING,
+                GoalStatus.BLOCKED,
+                GoalStatus.RECOVERING,
+            }:
                 self.store.transition_goal(
                     goal.id,
                     GoalStatus.REVISING,
                     reason=(
                         "ULTRA master-plan revision requested after a blocked quality gate"
-                        if current.status is GoalStatus.BLOCKED
+                        if current.status in {GoalStatus.BLOCKED, GoalStatus.RECOVERING}
                         else "ULTRA master-plan revision requested"
                     ),
                 )
@@ -4420,12 +5075,6 @@ class AgentRuntime:
             if not isinstance(exc, AgentProtocolError):
                 raise
             current = self.store.get_goal(goal.id)
-            if current.status is GoalStatus.REVISING:
-                self.store.transition_goal(
-                    goal.id,
-                    GoalStatus.PAUSED,
-                    reason="ULTRA repair plan contract did not converge",
-                )
             message = redact_text(str(exc), 2_000)
             checkpoint = WorkflowStageCheckpointV1(
                 stage="ultra_repair_plan",
@@ -4438,13 +5087,9 @@ class AgentRuntime:
             self.store.update_goal_metadata(
                 goal.id,
                 boundary_kind=WorkflowBoundaryKind.CONTRACT_INCOMPATIBILITY.value,
-                waiting_question=(
-                    "The in-scope repair plan did not satisfy its executable contract "
-                    "within the bounded repair budget. Retry the saved repair stage or "
-                    "change to an equal-or-stronger model."
-                ),
-                waiting_on="provider_contract",
-                resume_action="ultra_replan",
+                waiting_question="",
+                waiting_on="recovery",
+                resume_action="",
                 resume_status=GoalStatus.REVISING.value,
                 retry_reason=message,
                 replan_feedback=safe_feedback,
@@ -4455,29 +5100,72 @@ class AgentRuntime:
                 goal_id=goal.id,
                 payload=checkpoint.to_dict(),
             )
+            self._schedule_goal_retry(
+                self.store.get_goal(goal.id),
+                message,
+                recovery_kind="quality",
+            )
             return SliceResult(
-                "paused",
-                "The saved Ultra repair plan needs another targeted contract attempt. "
-                "No new workspace mutation or approval occurred.",
-                needs_user=True,
-                phase="planning",
+                "recovering",
+                "The saved Ultra repair-plan checkpoint will continue with a different "
+                "contract strategy. No workspace mutation or approval was replayed.",
+                needs_user=False,
+                phase="recovering",
                 reason=message,
-                waiting_on="provider_contract",
+                waiting_on="recovery",
                 workspace_mutated=False,
-                resume_action="ultra_replan",
+                resume_action="",
             )
 
     def close(self) -> None:
-        """Checkpoint background ULTRA work before the SQLite connection closes."""
+        """Stop owned work and checkpoint it before the store can close."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-        if self.ultra_session is not None:
-            self.ultra_session.close()
+        # Closing the terminal/app revokes this process's right to keep a
+        # provider request or background worker alive.  Signal the watchdog
+        # before stopping the Web server or releasing the OS owner lease so a
+        # newer session can never inherit a still-running old stream.
+        self._stop_event.set()
+        active = self._active_provider_abandon
+        if active is not None:
+            active.set()
+        cancel = getattr(self.provider, "cancel_active_request", None) or getattr(
+            self.provider, "cancel", None
+        )
+        if callable(cancel):
+            try:
+                cancel()
+            except (Exception, KeyboardInterrupt):
+                # A second Ctrl-C can land while Windows is waiting on the
+                # provider's best-effort unload request. Shutdown must still
+                # release the execution lease and close the state store
+                # without printing another traceback.
+                pass
+        owns_execution = False
         try:
             session = self.store.get_workflow_session(self.session_id)
             lease = dict((session.get("state") or {}).get("execution_lease") or {})
+            owns_execution = bool(
+                str(lease.get("worker_id") or "") == self._worker_id
+                and str(lease.get("lease_state") or "").casefold() == "active"
+            )
+        except Exception:
+            lease = {}
+        if owns_execution:
+            try:
+                self.checkpoint_interrupt(
+                    "application closed; the owning session was stopped"
+                )
+            except Exception:
+                # Lease release below still makes liveness truthful.  Startup
+                # recovery will mark any in-flight mutation uncertain rather
+                # than replaying it.
+                pass
+        if self.ultra_session is not None:
+            self.ultra_session.close()
+        try:
             if str(lease.get("worker_id") or "") == self._worker_id:
                 self._release_execution_lease(stage="runtime-closed", state="released")
         except Exception:
@@ -4519,8 +5207,11 @@ class AgentRuntime:
         repair_paused = bool(
             goal is not None
             and goal.status is GoalStatus.PAUSED
-            and str(goal.metadata.get("resume_action") or "")
-            in {"inspect_verification", "retry_verification", "ultra_replan"}
+            and (
+                bool(goal.metadata.get("auto_retryable"))
+                or str(goal.metadata.get("resume_action") or "")
+                in {"inspect_verification", "retry_verification", "ultra_replan"}
+            )
         )
         if goal is None or (
             goal.status not in {
@@ -4621,10 +5312,10 @@ class AgentRuntime:
                         "mutation_replayed": False,
                     },
                 )
-                self.store.transition_goal(
-                    goal.id,
-                    GoalStatus.PAUSED,
-                    reason="restored Ultra verification boundary",
+                self._schedule_goal_retry(
+                    self.store.get_goal(goal.id),
+                    "Saved Ultra verification evidence requires an alternate independent verification strategy.",
+                    recovery_kind="verification",
                 )
             else:
                 feedback = redact_text(
@@ -4662,10 +5353,10 @@ class AgentRuntime:
                         "mutation_replayed": False,
                     },
                 )
-                self.store.transition_goal(
-                    goal.id,
-                    GoalStatus.PAUSED,
-                    reason="restored Ultra quality-revision boundary",
+                self._schedule_goal_retry(
+                    self.store.get_goal(goal.id),
+                    feedback,
+                    recovery_kind="quality",
                 )
             self.store.append_event(
                 "ultra.goal_terminal_state_reconciled",
@@ -4675,7 +5366,7 @@ class AgentRuntime:
                 payload={
                     "run_status": run.status.value,
                     "prior_goal_status": goal.status.value,
-                    "goal_status": GoalStatus.PAUSED.value,
+                    "goal_status": GoalStatus.RECOVERING.value,
                     "diagnostic": dict(non_candidate or {}),
                     "candidate_defect": candidate_defect,
                     "mutation_replayed": False,
@@ -4693,7 +5384,7 @@ class AgentRuntime:
             waiting_question="",
             waiting_on="recovery",
             resume_status=GoalStatus.RUNNING.value,
-            resume_action="Retry",
+            resume_action="",
             retry_reason=(
                 "The recursive harness stopped at a saved checkpoint. Retry resumes "
                 "unfinished branches without replaying accepted mutations."
@@ -4706,10 +5397,10 @@ class AgentRuntime:
                 "mutation_replayed": False,
             },
         )
-        self.store.transition_goal(
-            goal.id,
-            GoalStatus.BLOCKED,
-            reason="restored terminal ULTRA failure checkpoint",
+        self._schedule_goal_retry(
+            self.store.get_goal(goal.id),
+            diagnostic,
+            recovery_kind="checkpoint",
         )
         self.store.append_event(
             "ultra.goal_terminal_state_reconciled",
@@ -4719,7 +5410,7 @@ class AgentRuntime:
             payload={
                 "run_status": run.status.value,
                 "prior_goal_status": goal.status.value,
-                "goal_status": GoalStatus.BLOCKED.value,
+                "goal_status": GoalStatus.RECOVERING.value,
                 "diagnostic": diagnostic,
                 "mutation_replayed": False,
             },
@@ -4859,6 +5550,40 @@ class AgentRuntime:
             workspace=str(self.workspace),
             sandboxed=self.access_level == "full",
         )
+        # AUTO is the policy decision: a reversible/read-only in-workspace
+        # action must not enter the approval UI at all.  Previously AUTO only
+        # influenced Sleep mode, so a headless ``preview_html`` was still
+        # persisted as a high-risk approval and every verification retry asked
+        # the same question again.
+        if policy.requirement is ApprovalRequirement.AUTO:
+            if goal is not None:
+                pending = goal.metadata.get("pending_tool_approval")
+                pending = dict(pending) if isinstance(pending, Mapping) else {}
+                pending_arguments = pending.get("arguments")
+                if (
+                    str(pending.get("tool") or "") == str(name)
+                    and isinstance(pending_arguments, Mapping)
+                    and dict(pending_arguments) == redact_data(dict(args))
+                ):
+                    # Reconcile checkpoints written by older builds that
+                    # incorrectly prompted for this AUTO action.  Retrying the
+                    # saved tool consumes the stale boundary without asking the
+                    # user to approve it again.
+                    self.store.update_goal_metadata(
+                        goal.id,
+                        pending_tool_approval={},
+                        waiting_question="",
+                        waiting_on="tool",
+                        resume_action="",
+                    )
+                    self.store.append_event(
+                        "approval.auto_reconciled",
+                        goal_id=goal.id,
+                        entity_type="tool",
+                        entity_id=name,
+                        payload={"tool": name, "policy_group": policy.group},
+                    )
+            return True
         session_permissions = self._approval_session_groups()
         if "*" in session_permissions or policy.group in session_permissions:
             group_label = "all approved workspace actions"
@@ -6608,6 +7333,39 @@ class AgentRuntime:
                 reasons.append(f"visual fallback installation failed: {exc}")
         return None, "; ".join(reasons) or "no verified vision-capable model is available"
 
+    def selected_model_vision_capability(self) -> dict[str, Any]:
+        """Probe only the selected model for user-authored image input."""
+
+        provider_name, model_name, key = self._vision_provider_identity(self.provider)
+        profile = getattr(self.provider, "capability_profile", None)
+        capabilities = getattr(self.provider, "capabilities", None)
+        advertised = bool(
+            getattr(profile, "vision_support", False)
+            or getattr(capabilities, "supports_vision", False)
+            or self.model_capability_envelope().vision
+        )
+        if not advertised:
+            return {
+                "supported": False,
+                "provider": provider_name,
+                "model": model_name,
+                "model_fingerprint": key,
+                "reason": "the selected model does not advertise vision support",
+                "fallback_used": False,
+            }
+        try:
+            passed, reason = self._verify_vision_capability(self.provider)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            passed, reason = False, f"selected-model vision probe failed: {exc}"
+        return {
+            "supported": bool(passed),
+            "provider": provider_name,
+            "model": model_name,
+            "model_fingerprint": key,
+            "reason": str(reason or ""),
+            "fallback_used": False,
+        }
+
     def _evaluate_images_with_provider(
         self,
         images: list[dict[str, str]],
@@ -6616,7 +7374,17 @@ class AgentRuntime:
     ) -> Mapping[str, Any]:
         """Return image-bound evidence from the configured model or fail closed."""
 
-        evaluator, resolution_reason = self._resolve_vision_provider()
+        user_image_input = any(
+            ".coding-agent/chat-attachments/"
+            in str(item.get("path") or "").replace("\\", "/")
+            for item in images
+        )
+        if user_image_input:
+            selected = self.selected_model_vision_capability()
+            evaluator = self.provider if selected["supported"] else None
+            resolution_reason = str(selected.get("reason") or "")
+        else:
+            evaluator, resolution_reason = self._resolve_vision_provider()
         if evaluator is None:
             return {"status": "unsupported", "reason": resolution_reason}
 
@@ -6718,6 +7486,13 @@ class AgentRuntime:
             )
         logical_request_id = str(logical_request_id or f"{actor}-{step}-{uuid.uuid4().hex[:12]}")
         physical_request_id = f"{logical_request_id}:p{max(1, int(physical_attempt))}"
+        self._record_model_use_state(
+            "request_started",
+            actor=actor,
+            logical_request_id=logical_request_id,
+            physical_request_id=physical_request_id,
+            physical_attempt=physical_attempt,
+        )
         results: Queue[tuple[str, Any]] = Queue(maxsize=1)
         abandoned = Event()
         self._active_provider_abandon = abandoned
@@ -6971,11 +7746,50 @@ class AgentRuntime:
                     elapsed_seconds=max(0, int(time.monotonic() - started_at)),
                     heartbeat_at=time.time(),
                 )
+                self._record_model_use_state(
+                    "request_failed",
+                    actor=actor,
+                    logical_request_id=logical_request_id,
+                    physical_request_id=physical_request_id,
+                    physical_attempt=physical_attempt,
+                    error=str(exc),
+                )
+                self._publish_visible_activity(
+                    "provider.request_failed",
+                    f"{self.provider_name}/{self.model_name} request failed before a usable response was received.",
+                    actor=actor,
+                    provider=self.provider_name,
+                    model=self.model_name,
+                    logical_request_id=logical_request_id,
+                    physical_request_id=physical_request_id,
+                    physical_attempt=physical_attempt,
+                    transport_succeeded=False,
+                    error=redact_text(str(exc), 1_000),
+                )
                 results.put(("error", exc))
             else:
                 signal_at[0] = time.monotonic()
                 if not self._provider_accepts_activity:
                     provider_activity(ProviderActivityV1(state="completed"))
+                self._record_model_use_state(
+                    "response_received",
+                    actor=actor,
+                    logical_request_id=logical_request_id,
+                    physical_request_id=physical_request_id,
+                    physical_attempt=physical_attempt,
+                )
+                self._publish_visible_activity(
+                    "provider.request_succeeded",
+                    f"{self.provider_name}/{self.model_name} returned a response; typed-contract validation follows separately.",
+                    actor=actor,
+                    provider=self.provider_name,
+                    model=self.model_name,
+                    logical_request_id=logical_request_id,
+                    physical_request_id=physical_request_id,
+                    physical_attempt=physical_attempt,
+                    transport_succeeded=True,
+                    contract_accepted=None,
+                )
                 results.put(("result", value))
 
         worker = Thread(
@@ -7126,6 +7940,26 @@ class AgentRuntime:
                         f"cloud stream was silent for {int(quiet)} seconds"
                         if silent
                         else f"provider call exceeded {int(deadline)} seconds"
+                    )
+                    self._record_model_use_state(
+                        "request_failed",
+                        actor=actor,
+                        logical_request_id=logical_request_id,
+                        physical_request_id=physical_request_id,
+                        physical_attempt=physical_attempt,
+                        error=reason,
+                    )
+                    self._publish_visible_activity(
+                        "provider.request_failed",
+                        f"{self.provider_name}/{self.model_name} request ended before a usable response was received.",
+                        actor=actor,
+                        provider=self.provider_name,
+                        model=self.model_name,
+                        logical_request_id=logical_request_id,
+                        physical_request_id=physical_request_id,
+                        physical_attempt=physical_attempt,
+                        transport_succeeded=False,
+                        error=reason,
                     )
                     raise TimeoutError(reason)
                 continue
@@ -7317,36 +8151,15 @@ class AgentRuntime:
                 return self.generate_plan()
             except ProviderUnavailableError as exc:
                 self.store.append_event("planning.checkpoint", goal_id=goal.id, payload={"error": redact_text(exc, 500)})
-                retry_after = getattr(exc, "retry_after_seconds", None)
-                overloaded = "temporarily overloaded" in str(exc).casefold()
-                self.store.update_goal_metadata(
-                    goal.id,
-                    waiting_question=(
-                        (
-                            "The selected provider is temporarily overloaded at a saved planning checkpoint. "
-                            "Retry after the shown backoff or change model; no work was replayed and no local fallback was applied."
-                        )
-                        if overloaded
-                        else
-                        "The provider retries were exhausted at a saved planning checkpoint. "
-                        "Choose retry, wait, or change model; no local fallback was applied."
-                    ),
-                    resume_status=GoalStatus.DISCOVERING.value,
-                    provider_recovery={
-                        "state": "paused",
-                        "error": redact_text(exc, 500),
-                        "automatic_fallback": False,
-                    },
-                    retry_not_before=(
-                        time.time() + int(retry_after)
-                        if retry_after is not None
-                        else None
-                    ),
-                )
-                self.store.transition_goal(
-                    goal.id,
-                    GoalStatus.PAUSED,
-                    reason="provider unavailable at planning checkpoint",
+                # Provider availability is an automatic recovery concern.  The
+                # durable planning checkpoint remains authoritative and the
+                # controller may repair the packet or fail over only within the
+                # compatible cloud pool.  Never turn this into a user Retry
+                # boundary or silently cross from cloud to local.
+                self._schedule_goal_retry(
+                    goal,
+                    str(exc),
+                    recovery_kind="provider_or_contract",
                 )
                 self.events.publish("error", str(exc))
                 return None
@@ -7767,10 +8580,14 @@ class AgentRuntime:
         requested_mode: str | RunMode | None = None,
         answers: Mapping[str, str] | None = None,
         resume_pending: bool = False,
+        user_message: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], SemanticTurnDecisionV2]:
         """Persist, obtain, and validate one model-owned semantic decision."""
 
-        session = self.store.get_workflow_session(self.session_id)
+        # A browser can issue its first route while another presentation read
+        # is repairing the lightweight session row. Re-check at the semantic
+        # boundary instead of assuming route_input's earlier read still holds.
+        session = self._ensure_workflow_session()
         state = dict(session.get("state", {}))
         existing = state.get("pending_semantic_turn")
         if not resume_pending and isinstance(existing, Mapping):
@@ -7852,7 +8669,7 @@ class AgentRuntime:
             # The exact request is durable before the first provider call.
             self.store.append_chat_message(
                 self.session_id,
-                {"role": "user", "content": original},
+                dict(user_message or {"role": "user", "content": original}),
                 event_key=f"semantic:{turn_id}:user",
                 run_id=turn_id,
             )
@@ -9191,10 +10008,41 @@ class AgentRuntime:
             )
             conversation.append(turn.to_message())
             for call in turn.tool_calls:
-                if call.name != "submit_plan_review":
+                if call.name == "begin_step":
+                    try:
+                        cycle_args = validate_control_call(call.name, call.args)
+                        result = self._begin_reasoning_step(
+                            goal,
+                            None,
+                            cycle_args,
+                            actor_id="plan-critic",
+                            actor_kind="reviewer",
+                        )
+                    except (ControlValidationError, StateStoreError, ValueError) as exc:
+                        result = f"Error: invalid begin_step request: {redact_text(exc, 1_000)}"
+                elif call.name == "assess_step":
+                    try:
+                        cycle_args = validate_control_call(call.name, call.args)
+                        result = self._assess_reasoning_step(
+                            goal,
+                            cycle_args,
+                            actor_id="plan-critic",
+                        )
+                    except (ControlValidationError, StateStoreError, ValueError) as exc:
+                        result = f"Error: invalid assess_step request: {redact_text(exc, 1_000)}"
+                elif call.name != "submit_plan_review":
                     result = f"Error: plan critic may only call submit_plan_review, not {call.name}"
                 else:
                     try:
+                        cycle_error = self._reasoning_cycle_action(
+                            goal,
+                            actor_id="plan-critic",
+                            entity_kind="control_call",
+                            entity_id=call.id,
+                            relation="reviewed",
+                        )
+                        if cycle_error is not None:
+                            raise ControlValidationError(cycle_error)
                         result_args = validate_control_call(call.name, call.args)
                         issues = [
                             dict(item)
@@ -9234,6 +10082,21 @@ class AgentRuntime:
                                     "classified blocking issue object; optional improvements "
                                     "must use verdict=pass with advisory issues"
                                 )
+                        self._harness_complete_reasoning_cycle(
+                            goal,
+                            actor_id="plan-critic",
+                            observed_result=(
+                                "Independent plan review accepted with verdict "
+                                f"{result_args.get('verdict')}."
+                            ),
+                            evidence_ref=f"control_call:{call.id}",
+                            verdict="confirmed",
+                            next_decision=(
+                                "Accept the candidate through the remaining gates."
+                                if result_args.get("verdict") == "pass"
+                                else "Return the classified blocking issues to planning."
+                            ),
+                        )
                         conversation.append({"role": "tool", "id": call.id, "name": call.name, "content": "Review accepted by harness."})
                         return result_args
                     except ControlValidationError as exc:
@@ -9876,69 +10739,511 @@ class AgentRuntime:
             self.config.goal_retry_base_ms * (2**exponent),
         )
 
-    def _schedule_goal_retry(self, goal: Goal, reason: str) -> Goal:
+    def _schedule_goal_retry(
+        self,
+        goal: Goal,
+        reason: str,
+        *,
+        recovery_kind: str = "provider_or_contract",
+    ) -> Goal:
+        prior_attempt_id = str(goal.metadata.get("recovery_attempt_id") or "")
+        if prior_attempt_id:
+            prior_attempt = next(
+                (
+                    item
+                    for item in self.store.list_recovery_attempts(
+                        self.session_id, limit=500
+                    )
+                    if item.id == prior_attempt_id
+                ),
+                None,
+            )
+            if (
+                prior_attempt is not None
+                and prior_attempt.outcome is RecoveryAttemptOutcome.RUNNING
+            ):
+                self.store.complete_recovery_attempt(
+                    prior_attempt.id,
+                    RecoveryAttemptOutcome.FAILED,
+                    output_fingerprint=workflow_fingerprint(
+                        self._durable_progress_snapshot(goal.id)
+                    ),
+                    error=redact_text(reason, 2_000),
+                )
         attempt = int(goal.metadata.get("goal_attempt", 0)) + 1
         consecutive = int(goal.metadata.get("consecutive_retries", 0)) + 1
-        retry_ms = self._goal_retry_delay_ms(consecutive)
+        strategy_matrix = {
+            "quality": (
+                "replan_from_failure_evidence",
+                "alternate_hypothesis_and_verification",
+                "compatible_cloud_model_failover",
+            ),
+            "verification": (
+                "repair_verification_packet",
+                "alternate_independent_verification",
+                "compatible_cloud_model_failover",
+            ),
+            "verification_repeat": (
+                "alternate_independent_verification",
+                "compatible_cloud_model_failover",
+                "await_distinct_verifier_or_harness_state",
+            ),
+            "checkpoint": (
+                "restore_exact_saved_checkpoint",
+                "rebuild_compact_packet_from_checkpoint",
+                "compatible_cloud_model_failover",
+            ),
+            "provider_or_contract": (
+                "repair_packet_from_exact_error",
+                "rebuild_compact_packet_from_checkpoint",
+                "compatible_cloud_model_failover",
+            ),
+        }
+        strategies = strategy_matrix.get(
+            recovery_kind,
+            strategy_matrix["provider_or_contract"],
+        )
+        strategy = (
+            strategies[consecutive - 1]
+            if consecutive <= len(strategies)
+            else "await_cloud_or_harness_state_change"
+        )
+        retry_ms = (
+            self._goal_retry_delay_ms(consecutive)
+            if strategy != "await_cloud_or_harness_state_change"
+            else 300_000
+        )
         safe_reason = redact_text(reason, 1_000)
+        checkpoint_payload = goal.metadata.get("workflow_stage_checkpoint")
+        if not isinstance(checkpoint_payload, Mapping):
+            checkpoint_payload = {
+                "goal_id": goal.id,
+                "status": goal.status.value,
+                "plan_revision": goal.active_plan_revision,
+                "mutation_sequence": int(
+                    goal.metadata.get("mutation_sequence", 0) or 0
+                ),
+            }
+        checkpoint_payload = dict(checkpoint_payload)
+        checkpoint_identity = dict(checkpoint_payload)
+        for transient_key in (
+            "attempts",
+            "failed_models",
+            "retry_not_before",
+            "recovery_disposition",
+            "auto_resumable",
+        ):
+            checkpoint_identity.pop(transient_key, None)
+        checkpoint_fingerprint = workflow_fingerprint(checkpoint_identity)
+        input_fingerprint = workflow_fingerprint(
+            {
+                "reason": safe_reason,
+                "objective": goal.objective,
+                "checkpoint": checkpoint_fingerprint,
+            }
+        )
+        capability_value = goal.metadata.get("model_capability_envelope")
+        model_fingerprint = workflow_fingerprint(
+            {
+                "provider": self.provider_name,
+                "model": self.model_name,
+                "capability": capability_value if isinstance(capability_value, Mapping) else {},
+            }
+        )
+        external_state_fingerprint = (
+            workflow_fingerprint(
+                {
+                    "provider": self.provider_name,
+                    "model": self.model_name,
+                    "schema": 18,
+                    "availability_probe_window": int(time.time() // 300),
+                }
+            )
+            if strategy == "await_cloud_or_harness_state_change"
+            else ""
+        )
+        retry_not_before = time.time() + (retry_ms / 1_000)
+        model_identity = f"{self.provider_name}/{self.model_name}"
+        models_tried = list(
+            dict.fromkeys(
+                (
+                    *(
+                        str(item)
+                        for item in (goal.metadata.get("recovery_models_tried") or ())
+                        if str(item)
+                    ),
+                    *(
+                        str(item)
+                        for item in (checkpoint_payload.get("failed_models") or ())
+                        if str(item)
+                    ),
+                    model_identity,
+                )
+            )
+        )
+        durable_checkpoint = {
+            **checkpoint_payload,
+            "failed_models": models_tried,
+            "retry_not_before": retry_not_before,
+            "recovery_disposition": strategy,
+            "auto_resumable": True,
+        }
+        recovery_attempt: RecoveryAttemptV1 | None = None
+        duplicate_attempt = False
+        try:
+            recovery_attempt = self.store.begin_recovery_attempt(
+                session_id=self.session_id,
+                goal_id=goal.id,
+                stage=str(checkpoint_payload.get("stage") or goal.status.value),
+                checkpoint_fingerprint=checkpoint_fingerprint,
+                input_fingerprint=input_fingerprint,
+                model_fingerprint=model_fingerprint,
+                strategy=strategy,
+                source_run_id=str(checkpoint_payload.get("source_run_id") or ""),
+                mutation_sequence=int(
+                    goal.metadata.get("mutation_sequence", 0) or 0
+                ),
+                retry_not_before=retry_not_before,
+                external_state_fingerprint=external_state_fingerprint,
+            )
+        except StateStoreError as exc:
+            if "duplicate recovery attempt rejected" not in str(exc):
+                raise
+            duplicate_attempt = True
+        # Once every bounded recovery strategy has been tried, or the exact
+        # same attempt was rejected as a duplicate, automatic resume must stop
+        # at the durable checkpoint. Replaying that checkpoint in a tight loop
+        # only churns the provider and makes the terminal UI appear to flicker;
+        # the user can explicitly resume after changing the provider/harness
+        # state.
+        automatic_recovery = (
+            strategy != "await_cloud_or_harness_state_change"
+            and not duplicate_attempt
+        )
+        durable_checkpoint["auto_resumable"] = automatic_recovery
         updated = self.store.update_goal_metadata(
             goal.id,
             goal_attempt=attempt,
             consecutive_retries=consecutive,
             retry_reason=safe_reason,
             retry_after_ms=retry_ms,
-            auto_retryable=True,
+            retry_not_before=retry_not_before,
+            auto_retryable=automatic_recovery,
+            waiting_question="",
+            waiting_on="recovery",
+            resume_action="",
+            recovery_strategy=strategy,
+            recovery_kind=recovery_kind,
+            recovery_attempt_id=(
+                recovery_attempt.id
+                if recovery_attempt is not None
+                else str(goal.metadata.get("recovery_attempt_id") or "")
+            ),
+            recovery_checkpoint_fingerprint=checkpoint_fingerprint,
+            recovery_duplicate_suppressed=duplicate_attempt,
+            recovery_external_state_fingerprint=external_state_fingerprint,
+            recovery_models_tried=models_tried,
+            workflow_stage_checkpoint=durable_checkpoint,
         )
         self.store.append_event(
             "goal.retry_scheduled",
             goal_id=goal.id,
-            payload={"attempt": attempt, "delay_ms": retry_ms, "reason": safe_reason},
-        )
-        self._work_conversation.append(
-            {
-                "role": "user",
-                "content": (
-                    f"SELF-RETRY ATTEMPT {attempt}. The prior attempt did not advance the durable goal: "
-                    f"{safe_reason}. Reassess the failed hypothesis and recent evidence. Choose a materially "
-                    "different evidence-producing action, delegate a narrower role, or propose a revised "
-                    "executable plan. Do not repeat the same action or answer only in prose."
+            payload={
+                "attempt": attempt,
+                "delay_ms": retry_ms,
+                "reason": safe_reason,
+                "strategy": strategy,
+                "recovery_attempt_id": recovery_attempt.id if recovery_attempt else "",
+                "duplicate_suppressed": duplicate_attempt,
+                "checkpoint_fingerprint": checkpoint_fingerprint,
+                "mutation_sequence": int(
+                    goal.metadata.get("mutation_sequence", 0) or 0
                 ),
-            }
+            },
         )
-        return updated
-
-    def _schedule_provider_retry(self, goal: Goal, reason: str) -> tuple[Goal, bool]:
-        """Retry transient provider failures, then stop at an actionable boundary."""
-
-        updated = self._schedule_goal_retry(goal, reason)
-        consecutive = int(updated.metadata.get("consecutive_retries", 0))
-        if consecutive < self.config.provider_failure_limit:
-            return updated, True
-        waiting = (
-            "Provider access failed repeatedly. Check the selected model, credentials, "
-            "network, or local service, then use Settings or /resume."
-        )
-        updated = self.store.update_goal_metadata(
-            updated.id,
-            retry_after_ms=0,
-            auto_retryable=False,
-            waiting_question=waiting,
-            resume_status=GoalStatus.RUNNING.value,
-        )
-        if updated.status is GoalStatus.RUNNING:
+        if not duplicate_attempt:
+            self._work_conversation.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"RECOVERY ATTEMPT {attempt} · strategy={strategy}. The prior attempt "
+                        f"did not advance the durable goal: {safe_reason}. Continue only from "
+                        "the accepted checkpoint. Change the packet, hypothesis, model, or "
+                        "verification strategy as named; do not repeat a completed action, "
+                        "workspace mutation, or rejected attempt fingerprint."
+                    ),
+                }
+            )
+        if updated.status not in {
+            GoalStatus.RECOVERING,
+            GoalStatus.CANCELLED,
+            GoalStatus.AWAITING_PLAN_APPROVAL,
+        }:
             updated = self.store.transition_goal(
                 updated.id,
-                GoalStatus.PAUSED,
-                reason="repeated provider failures require user action",
+                GoalStatus.RECOVERING,
+                reason=f"automatic recovery scheduled with strategy {strategy}",
+            )
+        return updated
+
+    @staticmethod
+    def _provider_failure_requires_user(error: BaseException) -> bool:
+        """Return true only for an explicit credential/authority failure."""
+
+        current: BaseException | None = error
+        seen: set[int] = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if isinstance(current, ProviderRequestError):
+                status_code = current.diagnostic.status_code
+                if status_code in {401, 403}:
+                    return True
+            cause = getattr(current, "__cause__", None)
+            current = (
+                cause
+                if isinstance(cause, BaseException)
+                else getattr(current, "__context__", None)
+            )
+        message = str(error).casefold()
+        return any(
+            marker in message
+            for marker in (
+                "missing api key",
+                "api key is required",
+                "invalid api key",
+                "authentication required",
+                "invalid credential",
+            )
+        )
+
+    @staticmethod
+    def _provider_retry_delay_ms(consecutive: int) -> int:
+        return min(300_000, 5_000 * (2 ** min(6, max(0, consecutive - 1))))
+
+    def record_harness_defect_candidate(
+        self,
+        reason: str,
+        checkpoint: Mapping[str, Any],
+    ) -> tuple[Goal | None, bool]:
+        """Escalate only a stable cross-model, post-restore harness failure."""
+
+        goal = self.active_goal()
+        if goal is None:
+            return None, False
+        stage = str(checkpoint.get("stage") or "unknown").strip() or "unknown"
+        normalized_reason = " ".join(str(reason).split())[:2_000]
+        defect_fingerprint = hashlib.sha256(
+            f"{stage}\0{normalized_reason}".encode("utf-8", errors="replace")
+        ).hexdigest()
+        prior = dict(goal.metadata.get("harness_defect_audit") or {})
+        same_failure = prior.get("fingerprint") == defect_fingerprint
+        occurrences = int(prior.get("occurrences") or 0) + 1 if same_failure else 1
+        restore_attempts = (
+            int(prior.get("checkpoint_restore_attempts") or 0)
+            + (1 if same_failure else 0)
+        )
+        tried_models = list(
+            dict.fromkeys(
+                (
+                    *(
+                        str(item)
+                        for item in prior.get("models_tried", ())
+                        if str(item)
+                    ),
+                    str(self.model_name or ""),
+                )
+            )
+        )
+        stable_defect = bool(
+            occurrences >= 3
+            and restore_attempts >= 2
+            and len({item.casefold() for item in tried_models if item}) >= 2
+        )
+        audit = {
+            "fingerprint": defect_fingerprint,
+            "stage": stage,
+            "occurrences": occurrences,
+            "checkpoint_restore_attempts": restore_attempts,
+            "models_tried": tried_models,
+            "source_run_id": str(checkpoint.get("source_run_id") or ""),
+            "last_reason": redact_text(normalized_reason, 1_000),
+            "stable": stable_defect,
+        }
+        goal = self.store.update_goal_metadata(
+            goal.id,
+            harness_defect_audit=audit,
+        )
+        self.store.append_event(
+            "harness.defect_audited",
+            goal_id=goal.id,
+            payload={
+                **audit,
+                "last_reason": redact_text(normalized_reason, 500),
+                "workspace_mutated": False,
+            },
+        )
+        if not stable_defect:
+            return goal, False
+
+        recovery_reason = (
+            f"Harness defect fingerprint {defect_fingerprint[:12]} repeated at {stage}; "
+            "keep the accepted checkpoint and wait for a different repair packet, "
+            "compatible cloud model, provider state, or harness version."
+        )
+        goal = self._schedule_goal_retry(goal, recovery_reason)
+        goal = self.store.update_goal_metadata(
+            goal.id,
+            waiting_question="",
+            waiting_on="recovery",
+            boundary_kind=WorkflowBoundaryKind.HARNESS_DEFECT.value,
+            auto_retryable=True,
+            harness_recovery={
+                "state": "recovering",
+                "stage": stage,
+                "attempt": occurrences,
+                "model": self.model_name,
+                "reason": redact_text(normalized_reason, 1_000),
+                "retry_not_before": goal.metadata.get("retry_not_before"),
+                "recovery_disposition": str(
+                    goal.metadata.get("recovery_strategy")
+                    or "await_cloud_or_harness_state_change"
+                ),
+                "auto_resumable": True,
+                "workspace_mutated": False,
+                "diagnostic_kind": WorkflowBoundaryKind.HARNESS_DEFECT.value,
+                "fingerprint": defect_fingerprint,
+            },
+        )
+        if goal.status not in {GoalStatus.RECOVERING, GoalStatus.CANCELLED}:
+            goal = self.store.transition_goal(
+                goal.id,
+                GoalStatus.RECOVERING,
+                reason="harness defect remains owned by automatic recovery",
             )
         self.events.publish(
             "checkpoint",
-            waiting,
-            paused=True,
-            retry_exhausted=True,
-            attempts=consecutive,
+            recovery_reason,
+            paused=False,
+            requires_user=False,
+            continues=True,
+            boundary_kind=WorkflowBoundaryKind.HARNESS_DEFECT.value,
+            fingerprint=defect_fingerprint,
+            stage=stage,
         )
-        return updated, False
+        return goal, False
+
+    def _schedule_provider_retry(
+        self,
+        goal: Goal,
+        reason: str,
+        *,
+        requires_user: bool = False,
+    ) -> tuple[Goal, bool]:
+        """Persist provider recovery without turning transient outages into prompts."""
+
+        updated = self._schedule_goal_retry(goal, reason)
+        consecutive = int(updated.metadata.get("consecutive_retries", 0))
+        if requires_user:
+            waiting = (
+                "Provider credentials or account permission were rejected. Update the "
+                "credential in Settings, then resume the saved stage."
+            )
+            updated = self.store.update_goal_metadata(
+                updated.id,
+                retry_after_ms=0,
+                retry_not_before=None,
+                auto_retryable=False,
+                waiting_question=waiting,
+                waiting_on="credential",
+                boundary_kind=WorkflowBoundaryKind.PERMISSION_REQUIRED.value,
+                resume_status=(
+                    GoalStatus.RUNNING.value
+                    if updated.active_plan_revision is not None
+                    else GoalStatus.DISCOVERING.value
+                ),
+            )
+            if updated.status not in {GoalStatus.PAUSED, GoalStatus.CANCELLED}:
+                updated = self.store.transition_goal(
+                    updated.id,
+                    GoalStatus.PAUSED,
+                    reason="provider credential requires user authority",
+                )
+            self.events.publish(
+                "checkpoint",
+                waiting,
+                paused=True,
+                requires_user=True,
+                boundary_kind=WorkflowBoundaryKind.PERMISSION_REQUIRED.value,
+                attempts=consecutive,
+            )
+            return updated, False
+
+        retry_ms = self._provider_retry_delay_ms(consecutive)
+        retry_not_before = time.time() + (retry_ms / 1_000)
+        recovery = dict(updated.metadata.get("provider_recovery") or {})
+        failed_models = tuple(
+            dict.fromkeys(
+                (
+                    *(
+                        str(item)
+                        for item in recovery.get("failed_models", ())
+                        if str(item)
+                    ),
+                    str(self.model_name or ""),
+                )
+            )
+        )
+        updated = self.store.update_goal_metadata(
+            updated.id,
+            retry_after_ms=retry_ms,
+            retry_not_before=retry_not_before,
+            auto_retryable=True,
+            waiting_question="",
+            waiting_on="provider",
+            boundary_kind="",
+            resume_status=(
+                GoalStatus.RUNNING.value
+                if updated.active_plan_revision is not None
+                else GoalStatus.DISCOVERING.value
+            ),
+            provider_recovery={
+                **recovery,
+                "state": "recovering",
+                "stage": updated.status.value,
+                "attempts": consecutive,
+                "model": self.model_name,
+                "recovery_disposition": (
+                    "model_failover"
+                    if consecutive >= self.config.provider_failure_limit
+                    else "retry_same_stage"
+                ),
+                "failed_models": list(failed_models),
+                "retry_not_before": retry_not_before,
+                "last_error": redact_text(reason, 1_000),
+                "auto_resumable": True,
+            },
+        )
+        if updated.status not in {GoalStatus.RECOVERING, GoalStatus.CANCELLED}:
+            updated = self.store.transition_goal(
+                updated.id,
+                GoalStatus.RECOVERING,
+                reason="automatic provider recovery owns the saved checkpoint",
+            )
+        self.events.publish(
+            "retry_wait",
+            f"Provider recovery attempt {consecutive} is scheduled.",
+            delay_ms=retry_ms,
+            retry_not_before=retry_not_before,
+            attempts=consecutive,
+            model=self.model_name,
+            recovery_disposition=(
+                "model_failover"
+                if consecutive >= self.config.provider_failure_limit
+                else "retry_same_stage"
+            ),
+            continues=True,
+        )
+        return updated, True
 
     def wait_for_scheduled_retry(self) -> int:
         """Apply one bounded backoff delay for a retryable durable attempt."""
@@ -9964,7 +11269,11 @@ class AgentRuntime:
                 interval = min(0.25, remaining)
                 self.sleeper(interval)
                 remaining -= interval
-            self.store.update_goal_metadata(goal.id, retry_after_ms=0)
+            self.store.update_goal_metadata(
+                goal.id,
+                retry_after_ms=0,
+                retry_not_before=None,
+            )
         return delay_ms
 
     def generate_plan(
@@ -9981,20 +11290,10 @@ class AgentRuntime:
         except ProviderUnavailableError as exc:
             goal = self.active_goal()
             if goal is not None:
-                overloaded = "temporarily overloaded" in str(exc).casefold()
-                self._pause_planning(
+                _updated, retrying = self._schedule_provider_retry(
                     goal,
-                    (
-                        "The selected provider is temporarily overloaded. The planning checkpoint is saved; retry after the backoff or change model."
-                        if overloaded
-                        else "Planning provider retries were exhausted. Fix connectivity/rate limits, add guidance if useful, then use /resume."
-                    ),
-                    (
-                        "planning provider temporarily overloaded"
-                        if overloaded
-                        else "planning provider unavailable after bounded retries"
-                    ),
-                    provider_failure=True,
+                    f"planning provider unavailable at saved checkpoint: {redact_text(exc, 500)}",
+                    requires_user=self._provider_failure_requires_user(exc),
                 )
             # A planning call may be entered directly by the Web workspace
             # (before the terminal controller has a worker thread to finalize
@@ -10004,10 +11303,10 @@ class AgentRuntime:
             # look enabled while its local-model switch is rejected as a
             # second live worker.
             self._release_execution_lease(
-                stage="planning-boundary",
-                state="boundary",
+                stage="planning-recovery" if goal is not None and retrying else "planning-boundary",
+                state="recovering" if goal is not None and retrying else "boundary",
             )
-            raise
+            return None
 
     def _generate_plan(
         self,
@@ -10404,6 +11703,20 @@ class AgentRuntime:
                 name="list_files",
                 args={"path": "."},
             )
+            self._begin_reasoning_step(
+                goal,
+                previous_plan,
+                {
+                    "intent": "Inspect the workspace root before planning",
+                    "basis": "The planning contract requires repository evidence before a proposal.",
+                    "expected_evidence": "A stable directory listing for the configured workspace.",
+                    "verification_strategy": "Use the read-only list_files result as the planning inspection receipt.",
+                    "execution_mode": "direct",
+                    "target": ".",
+                },
+                actor_id="planner",
+                actor_kind="planner",
+            )
             self.events.publish(
                 "tool_call",
                 preflight_call.name,
@@ -10417,6 +11730,29 @@ class AgentRuntime:
                 task_id=None,
                 actor="planner",
             )
+            preflight_cycle = self.store.get_open_reasoning_cycle(
+                self.session_id, "planner"
+            )
+            if preflight_cycle is not None:
+                preflight_links = self.store.list_reasoning_cycle_links(
+                    preflight_cycle.id
+                )
+                if preflight_links:
+                    self._harness_complete_reasoning_cycle(
+                        goal,
+                        actor_id="planner",
+                        observed_result=redact_text(preflight_result, 2_000),
+                        evidence_ref=(
+                            f"{preflight_links[-1]['entity_kind']}:"
+                            f"{preflight_links[-1]['entity_id']}"
+                        ),
+                        verdict=(
+                            "failed"
+                            if preflight_result.startswith("Error:")
+                            else "confirmed"
+                        ),
+                        next_decision="Continue planning from the recorded workspace inspection.",
+                    )
             self.events.publish(
                 "tool_result",
                 preflight_result,
@@ -10589,6 +11925,67 @@ class AgentRuntime:
             for call in turn.tool_calls:
                 self.events.publish("tool_call", call.name, args=redact_data(call.args), actor="planner")
                 conversation_result: str | None = None
+                if call.name == "begin_step":
+                    try:
+                        cycle_args = validate_control_call(call.name, call.args)
+                        result = self._begin_reasoning_step(
+                            goal,
+                            previous_plan,
+                            cycle_args,
+                            actor_id="planner",
+                            actor_kind="planner",
+                        )
+                    except (ControlValidationError, StateStoreError, ValueError) as exc:
+                        result = f"Error: invalid begin_step request: {redact_text(exc, 1_000)}"
+                    conversation.append(
+                        {"role": "tool", "id": call.id, "name": call.name, "content": result}
+                    )
+                    self.events.publish(
+                        "tool_result", result, tool=call.name, actor="planner", phase="planning"
+                    )
+                    continue
+                if call.name == "assess_step":
+                    try:
+                        cycle_args = validate_control_call(call.name, call.args)
+                        result = self._assess_reasoning_step(
+                            goal,
+                            cycle_args,
+                            actor_id="planner",
+                        )
+                    except (ControlValidationError, StateStoreError, ValueError) as exc:
+                        result = f"Error: invalid assess_step request: {redact_text(exc, 1_000)}"
+                    conversation.append(
+                        {"role": "tool", "id": call.id, "name": call.name, "content": result}
+                    )
+                    self.events.publish(
+                        "tool_result", result, tool=call.name, actor="planner", phase="planning"
+                    )
+                    continue
+                if call.name not in READ_ONLY_TOOLS:
+                    cycle_error = self._reasoning_cycle_action(
+                        goal,
+                        actor_id="planner",
+                        entity_kind="control_call",
+                        entity_id=call.id,
+                        relation="submitted",
+                    )
+                    if cycle_error is not None:
+                        conversation.append(
+                            {
+                                "role": "tool",
+                                "id": call.id,
+                                "name": call.name,
+                                "content": cycle_error,
+                            }
+                        )
+                        self.events.publish(
+                            "tool_result",
+                            cycle_error,
+                            tool=call.name,
+                            actor="planner",
+                            phase="planning",
+                        )
+                        continue
                 if call.name == "propose_semantic_goal":
                     semantic_stage_attempted = True
                     try:
@@ -10980,6 +12377,16 @@ class AgentRuntime:
                                 },
                             )
                         successful_inspection_ids.add(reference)
+                        open_planner_cycle = self.store.get_open_reasoning_cycle(
+                            self.session_id, "planner"
+                        )
+                        if open_planner_cycle is not None:
+                            self.store.link_reasoning_cycle(
+                                open_planner_cycle.id,
+                                "inspection",
+                                reference,
+                                relation="observed",
+                            )
                         if goal.metadata.get("strategy_reinspection_required"):
                             self.store.update_goal_metadata(
                                 goal.id,
@@ -10992,6 +12399,30 @@ class AgentRuntime:
                         )
                 else:
                     result = f"Error: planning is read-only; tool '{call.name}' is unavailable before approval."
+                if (
+                    call.name in {
+                        "propose_semantic_goal",
+                        "propose_plan",
+                        "request_plan_input",
+                    }
+                    and not result.startswith("Error:")
+                ):
+                    self._harness_complete_reasoning_cycle(
+                        goal,
+                        actor_id="planner",
+                        observed_result=redact_text(result, 2_000),
+                        evidence_ref=f"control_call:{call.id}",
+                        verdict=(
+                            "partial" if call.name != "request_plan_input" else "confirmed"
+                        ),
+                        next_decision=(
+                            "Continue through deterministic plan gates from this candidate."
+                            if call.name == "propose_plan"
+                            else "Generate the execution plan from the accepted semantic contract."
+                            if call.name == "propose_semantic_goal"
+                            else "Wait for the consequential user decision."
+                        ),
+                    )
                 conversation.append(
                     {
                         "role": "tool",
@@ -11388,7 +12819,10 @@ class AgentRuntime:
                         consecutive_retries=0,
                         retry_reason="",
                         retry_after_ms=0,
+                        retry_not_before=None,
                         auto_retryable=False,
+                        provider_recovery={},
+                        harness_recovery={},
                         plan_questions=[],
                         waiting_question="",
                         strategy_attempts=[],
@@ -11567,6 +13001,15 @@ class AgentRuntime:
             inspection_refs=tuple(
                 f"inspection:{reference}" for reference in inspection_records
             ),
+            recovery_disposition=(
+                "model_failover"
+                if int(goal.metadata.get("consecutive_retries") or 0) + 1
+                >= self.config.provider_failure_limit
+                else "retry_same_stage"
+            ),
+            failed_models=(self.model_name,),
+            source_run_id=f"planning:{goal.id}",
+            auto_resumable=True,
         )
         self.store.update_goal_metadata(
             goal.id,
@@ -11635,11 +13078,90 @@ class AgentRuntime:
                 "The planner did not produce a critic-approved structured plan in its "
                 "bounded pass. Add guidance, then use /resume or choose Replan."
             )
-        self._pause_planning(
-            goal,
-            pause_question,
-            checkpoint_reason,
-            auto_recoverable=True,
+        # Typed-contract, critic, and quality failures are read-only planning
+        # failures. Preserve the exact stage and let Execution retry with a
+        # materially different packet/model instead of manufacturing a user
+        # decision. Genuine scope/authority contradictions are handled by the
+        # earlier planning-question and permission boundaries.
+        recovery_reason = (
+            f"{checkpoint_reason}. {pause_question} The next planning pass must "
+            "change its decomposition or evidence packet and must not repeat the "
+            "rejected response."
+        )
+        updated = self._schedule_goal_retry(goal, recovery_reason)
+        retry_ms = max(5_000, int(updated.metadata.get("retry_after_ms") or 0))
+        retry_not_before = time.time() + (retry_ms / 1_000)
+        prior_harness_recovery = dict(goal.metadata.get("harness_recovery") or {})
+        failed_models = list(
+            dict.fromkeys(
+                (
+                    *(
+                        str(item)
+                        for item in prior_harness_recovery.get("failed_models", ())
+                        if str(item)
+                    ),
+                    str(self.model_name or ""),
+                )
+            )
+        )
+        updated = self.store.update_goal_metadata(
+            updated.id,
+            retry_after_ms=retry_ms,
+            retry_not_before=retry_not_before,
+            waiting_question="",
+            waiting_on="model",
+            boundary_kind="",
+            resume_status=goal.status.value,
+            auto_retryable=True,
+            harness_recovery={
+                "state": "recovering",
+                "stage": exhausted_stage or "plan_critique",
+                "attempt": int(updated.metadata.get("consecutive_retries") or 1),
+                "model": self.model_name,
+                "failed_models": failed_models,
+                "reason": redact_text(last_plan_format_error or checkpoint_reason, 1_000),
+                "retry_not_before": retry_not_before,
+                "recovery_disposition": (
+                    "model_failover"
+                    if int(updated.metadata.get("consecutive_retries") or 1)
+                    >= self.config.provider_failure_limit
+                    else "retry_same_stage"
+                ),
+                "auto_resumable": True,
+                "workspace_mutated": False,
+            },
+            workflow_stage_checkpoint={
+                **stage_checkpoint.to_dict(),
+                "recovery_disposition": (
+                    "model_failover"
+                    if int(updated.metadata.get("consecutive_retries") or 1)
+                    >= self.config.provider_failure_limit
+                    else "retry_same_stage"
+                ),
+                "failed_models": failed_models,
+                "retry_not_before": retry_not_before,
+                "source_run_id": f"planning:{goal.id}",
+                "auto_resumable": True,
+                "version": 2,
+            },
+        )
+        if updated.status is not GoalStatus.RECOVERING:
+            self.store.transition_goal(
+                updated.id,
+                GoalStatus.RECOVERING,
+                reason="automatic planning recovery owns the saved checkpoint",
+            )
+        self.events.publish(
+            "retry_wait",
+            f"Planning recovery is scheduled at {exhausted_stage or 'plan_critique'}.",
+            stage=exhausted_stage or "plan_critique",
+            attempt=int(updated.metadata.get("consecutive_retries") or 1),
+            model=self.model_name,
+            reason=redact_text(last_plan_format_error or checkpoint_reason, 1_000),
+            retry_not_before=retry_not_before,
+            delay_ms=retry_ms,
+            continues=True,
+            workspace_mutated=False,
         )
         return None
 
@@ -12427,6 +13949,7 @@ class AgentRuntime:
                 payload={"state": "converged", "source": "explicit_user_visual_acceptance", "evidence_id": item.id},
             )
             return item
+        resume_requested = self._guidance_requests_resume(feedback)
         operational_guidance = self._guidance_is_operational(feedback)
         if operational_guidance:
             actions = []
@@ -12469,6 +13992,17 @@ class AgentRuntime:
             ):
                 self.store.update_goal_metadata(goal.id, user_answer=item.summary)
                 if not self._unresolved_recovery_entities(goal.id):
+                    self.resume()
+            elif goal.status == GoalStatus.PAUSED and resume_requested:
+                unresolved = self._unresolved_recovery_entities(goal.id)
+                if unresolved:
+                    self.events.publish(
+                        "warning",
+                        "Continue was understood, but crash-window work must be reconciled before the saved checkpoint can resume.",
+                        unresolved=list(unresolved),
+                        mutation_replayed=False,
+                    )
+                else:
                     self.resume()
             return item
         # Feedback is attached to the accepted semantic contract without
@@ -12555,6 +14089,8 @@ class AgentRuntime:
     def _guidance_is_operational(text: str) -> bool:
         lowered = str(text).casefold()
         return (
+            AgentRuntime._guidance_requests_resume(text)
+            or
             any(
                 marker in lowered
                 for marker in (
@@ -12578,6 +14114,26 @@ class AgentRuntime:
                 )
             )
         )
+
+    @staticmethod
+    def _guidance_requests_resume(text: str) -> bool:
+        """Recognize an explicit continue request without guessing inside prose."""
+
+        normalized = re.sub(r"[\s.!?،؛:]+", " ", str(text).casefold()).strip()
+        return normalized in {
+            "continue",
+            "continue please",
+            "resume",
+            "resume please",
+            "go on",
+            "keep going",
+            "كمل",
+            "كمل من فضلك",
+            "كمّل",
+            "كمّل من فضلك",
+            "استأنف",
+            "استمر",
+        }
 
     def _unresolved_recovery_entities(self, goal_id: str) -> tuple[str, ...]:
         action_ids = [
@@ -12825,6 +14381,29 @@ class AgentRuntime:
                 checkpoint="auto_reconciled_read_only",
             )
             reconciled.append(node.id)
+        remaining_uncertain_agents = any(
+            item.status is AgentRunStatus.UNCERTAIN
+            for item in self.store.list_agent_runs(run_id)
+        )
+        remaining_uncertain_nodes = any(
+            item.status is WorkNodeStatus.UNCERTAIN
+            for item in self.store.list_work_nodes(run_id)
+        )
+        if (
+            reconciled
+            and not remaining_uncertain_agents
+            and not remaining_uncertain_nodes
+        ):
+            self.store.update_goal_metadata(
+                goal.id,
+                auto_retryable=True,
+                waiting_question="",
+                waiting_on="recovery",
+                resume_action="",
+                retry_reason=(
+                    "Interrupted read-only ULTRA work was reset to its exact durable checkpoint."
+                ),
+            )
         return tuple(reconciled)
 
     def pause(self, reason: str = "paused by user") -> Goal:
@@ -13350,7 +14929,43 @@ class AgentRuntime:
                 resume_action="",
             )
             return self.replan_ultra(feedback)
+        recovery_checkpoint = (
+            dict(goal.metadata.get("workflow_stage_checkpoint") or {})
+            if goal is not None
+            and isinstance(goal.metadata.get("workflow_stage_checkpoint"), Mapping)
+            else {}
+        )
+        if (
+            goal is not None
+            and goal.status is GoalStatus.RECOVERING
+            and str(recovery_checkpoint.get("stage") or "") == "ultra_repair_plan"
+        ):
+            feedback = str(
+                goal.metadata.get("replan_feedback")
+                or goal.metadata.get("retry_reason")
+                or "Repair the saved Ultra plan from its accepted semantic foundation."
+            )
+            self.store.transition_goal(
+                goal.id,
+                GoalStatus.REVISING,
+                reason="automatically retrying saved Ultra repair-plan checkpoint",
+            )
+            self.store.update_goal_metadata(
+                goal.id,
+                waiting_question="",
+                waiting_on="model",
+                resume_action="",
+                retry_after_ms=0,
+                retry_not_before=None,
+                auto_retryable=False,
+            )
+            return self.replan_ultra(feedback)
         ultra_run = self.active_ultra_run() if goal is not None else None
+        ultra_run = (
+            self._select_approved_ultra_resume_run(goal, ultra_run)
+            if goal is not None
+            else None
+        )
         pending_ultra_questions = tuple(
             item
             for item in (
@@ -13368,7 +14983,7 @@ class AgentRuntime:
         )
         incomplete_ultra_foundation = bool(
             goal is not None
-            and goal.status is GoalStatus.PAUSED
+            and goal.status in {GoalStatus.PAUSED, GoalStatus.RECOVERING}
             and goal.active_plan_revision is None
             and ultra_run is not None
             and not ultra_question_boundary
@@ -13381,6 +14996,51 @@ class AgentRuntime:
                 )
             )
         )
+        ultra_engine_metadata = (
+            dict(ultra_run.config.get("engine_metadata") or {})
+            if ultra_run is not None
+            and isinstance(ultra_run.config.get("engine_metadata"), Mapping)
+            else {}
+        )
+        ultra_foundation_checkpoint = (
+            dict(ultra_engine_metadata.get("foundation_checkpoint") or {})
+            if isinstance(
+                ultra_engine_metadata.get("foundation_checkpoint"), Mapping
+            )
+            else {}
+        )
+        targeted_master_plan_resume = bool(
+            incomplete_ultra_foundation
+            and str(ultra_foundation_checkpoint.get("stage") or "")
+            == "master_plan"
+            and ultra_engine_metadata.get("accepted_goal_spec")
+            and ultra_engine_metadata.get("accepted_architecture")
+        )
+        if targeted_master_plan_resume:
+            self.store.transition_goal(
+                goal.id,
+                GoalStatus.DISCOVERING,
+                reason="resuming saved ULTRA master-plan checkpoint",
+            )
+            self.store.update_goal_metadata(
+                goal.id,
+                waiting_question="",
+                waiting_on="model",
+                resume_action="retry_ultra_master_plan",
+                resume_status=GoalStatus.DISCOVERING.value,
+                auto_retryable=True,
+            )
+            self.ultra_session = self._make_ultra_session()
+            self.store.append_event(
+                "ultra.master_plan_checkpoint_resume_requested",
+                goal_id=goal.id,
+                payload={
+                    "source_run_id": ultra_run.id,
+                    "mutation_replayed": False,
+                    "auto_resumable": True,
+                },
+            )
+            return self.ultra_session.restore(ultra_run.id)
         if incomplete_ultra_foundation:
             # Foundation roles are read-only and have no product mutation to
             # replay. A process stop before MasterPlanV1 therefore resumes by
@@ -13439,19 +15099,32 @@ class AgentRuntime:
             }
             and not str(goal.metadata.get("waiting_question") or "").strip()
         )
+        automatic_recovery_resume = bool(
+            goal is not None
+            and goal.status is GoalStatus.RECOVERING
+            and goal.metadata.get("auto_retryable")
+        )
+        manual_recovery_resume = bool(
+            goal is not None
+            and goal.status is GoalStatus.RECOVERING
+            and (
+                bool(goal.metadata.get("hard_stop"))
+                or bool(goal.metadata.get("recovery_duplicate_suppressed"))
+                or str(goal.metadata.get("recovery_strategy") or "")
+                == "await_cloud_or_harness_state_change"
+            )
+        )
         if goal is None or (
-            goal.status != GoalStatus.PAUSED and not resumable_failed_ultra
+            goal.status != GoalStatus.PAUSED
+            and not automatic_recovery_resume
+            and not manual_recovery_resume
+            and not resumable_failed_ultra
         ):
             raise RuntimeStateError("goal is not paused")
-        retry_not_before = goal.metadata.get("retry_not_before")
-        if (
-            retry_not_before is not None
-            and float(retry_not_before) > time.time()
-        ):
-            remaining = max(1, int(float(retry_not_before) - time.time()))
-            raise RuntimeStateError(
-                f"saved provider retry is waiting for {remaining} more second(s)"
-            )
+        # ``resume`` is also the explicit Retry override. Automatic callers
+        # honor ``retry_not_before`` before invoking it; a user-triggered
+        # resume intentionally bypasses the remaining backoff without
+        # replaying any completed action.
         reconciled_side_effects = self._auto_reconcile_declared_tool_side_effects(goal)
         if reconciled_side_effects:
             goal = self.store.get_goal(goal.id)
@@ -13473,10 +15146,22 @@ class AgentRuntime:
             goal.metadata.get("verification_retry_state") or {}
         )
         if bool(retry_state.get("exhausted")):
-            raise RuntimeStateError(
-                "the identical verification retry is exhausted; inspect the saved "
-                "evidence or change model before continuing"
+            self.store.update_goal_metadata(
+                goal.id,
+                verification_retry_state={
+                    **retry_state,
+                    "attempts": 0,
+                    "exhausted": False,
+                    "last_outcome": "automatic_strategy_change",
+                    "model": self.model_name,
+                },
+                retry_reason=(
+                    "The identical verification fingerprint was exhausted. "
+                    "Rebuild the verification packet or use a compatible cloud "
+                    "model; do not repeat the rejected check unchanged."
+                ),
             )
+            goal = self.store.get_goal(goal.id)
         if str(goal.metadata.get("resume_action") or "") == "retry_verification":
             blocker = dict(goal.metadata.get("verification_blocker") or {})
             failure_fingerprint = str(
@@ -13520,12 +15205,23 @@ class AgentRuntime:
             desired = GoalStatus.RUNNING if goal.active_plan_revision else GoalStatus.DISCOVERING
         self.store.update_goal_metadata(goal.id, waiting_question="")
         self.store.update_goal_metadata(goal.id, no_progress_slices=0)
+        recovery_feedback = str(goal.metadata.get("retry_reason") or "").strip()
+        resume_metadata: dict[str, Any] = {
+            "retry_after_ms": 0,
+            "retry_not_before": None,
+            "auto_retryable": False,
+            "hard_stop": False,
+            "recovery_duplicate_suppressed": False,
+        }
+        if goal.metadata.get("provider_recovery"):
+            resume_metadata["provider_recovery"] = {
+                **dict(goal.metadata.get("provider_recovery") or {}),
+                "state": "retrying",
+                "automatic_fallback": False,
+            }
         self.store.update_goal_metadata(
             goal.id,
-            retry_after_ms=0,
-            retry_not_before=None,
-            auto_retryable=False,
-            provider_recovery={"state": "retrying", "automatic_fallback": False},
+            **resume_metadata,
         )
         result = self.store.transition_goal(
             goal.id,
@@ -13537,7 +15233,10 @@ class AgentRuntime:
             ),
         )
         self.events.publish("phase", f"Goal resumed in {desired.value}.")
-        ultra_run_id = str(goal.metadata.get("ultra_run_id", ""))
+        ultra_run_id = str(
+            getattr(ultra_run, "id", "")
+            or goal.metadata.get("ultra_run_id", "")
+        )
         if (
             ultra_run_id
             and self.ultra_session is not None
@@ -13559,16 +15258,29 @@ class AgentRuntime:
             )
         if ultra_run_id and self.ultra_session is None:
             try:
-                self.restore_ultra(ultra_run_id)
-            except Exception:
+                restored = self.restore_ultra(ultra_run_id)
+            except Exception as exc:
                 current = self.store.get_goal(goal.id)
-                if current.status == GoalStatus.RUNNING:
+                current = self._schedule_goal_retry(
+                    current,
+                    "ULTRA scheduler restore failed without replaying a mutation: "
+                    + redact_text(exc, 1_000),
+                )
+                if current.status is not GoalStatus.RECOVERING:
                     self.store.transition_goal(
                         goal.id,
-                        GoalStatus.PAUSED,
-                        reason="ULTRA restore could not safely start",
+                        GoalStatus.RECOVERING,
+                        reason="ULTRA restore remains owned by automatic recovery",
                     )
-                raise
+                self.events.publish(
+                    "recovery",
+                    "ULTRA restore failed; automatic recovery kept the saved checkpoint.",
+                    error=redact_text(exc, 1_000),
+                    mutation_replayed=False,
+                    continues=True,
+                )
+                return self.store.get_goal(goal.id)
+            self._complete_pending_semantic_after_ultra_resume()
             self.events.publish(
                 "phase",
                 "ULTRA scheduler rebuilt from the last durable evidence gate.",
@@ -13576,10 +15288,17 @@ class AgentRuntime:
             return result
         if self.ultra_session is not None and self.ultra_session.running:
             self.ultra_session.resume()
+            self._complete_pending_semantic_after_ultra_resume()
             return result
         if desired in {GoalStatus.DISCOVERING, GoalStatus.REVISING}:
             self.generate_plan(
-                "Resume the interrupted planning pass from durable goal state.",
+                "Resume the interrupted planning pass from durable goal state. "
+                + (
+                    "Use this recovery evidence and choose a materially different "
+                    f"decomposition: {recovery_feedback}"
+                    if recovery_feedback
+                    else ""
+                ),
                 auto_approve_in_scope_repair=(
                     desired is GoalStatus.REVISING
                     and self.store.get_accepted_plan(goal.id) is not None
@@ -13724,12 +15443,128 @@ class AgentRuntime:
         )
         return result
 
-    def checkpoint_interrupt(self) -> Goal | None:
+    def checkpoint_interrupt(
+        self,
+        reason: str = "user interrupted the current work slice",
+    ) -> Goal | None:
         """Convert an asynchronous Ctrl-C window into explicit recoverable state."""
         recovery = self.store.recover_inflight()
         goal = self.active_goal()
         if goal is None:
             return None
+        automatic_shutdown = str(reason).casefold().startswith("application closed")
+        recovered_rows = {
+            str(item.get("id")): item
+            for item in self.store.list_actions(goal.id)
+            if str(item.get("id")) in set(recovery.action_ids)
+        }
+        unsafe_interruption = bool(
+            recovery.delegation_ids
+            or any(bool(item.get("mutating")) for item in recovered_rows.values())
+        )
+        human_boundary = bool(
+            goal.status
+            in {GoalStatus.PAUSED, GoalStatus.AWAITING_PLAN_APPROVAL}
+            and not bool(goal.metadata.get("auto_retryable"))
+            and (
+                str(goal.metadata.get("waiting_question") or "").strip()
+                or goal.metadata.get("plan_questions")
+                or goal.metadata.get("pending_tool_approval")
+                or goal.status is GoalStatus.AWAITING_PLAN_APPROVAL
+            )
+        )
+        preserved_recovery_boundary = bool(
+            goal.metadata.get("hard_stop")
+            or goal.metadata.get("recovery_duplicate_suppressed")
+            or str(goal.metadata.get("recovery_strategy") or "")
+            == "await_cloud_or_harness_state_change"
+        )
+        if automatic_shutdown and preserved_recovery_boundary:
+            self.store.update_goal_metadata(
+                goal.id,
+                auto_retryable=False,
+                retry_after_ms=0,
+                retry_not_before=None,
+                waiting_on="recovery",
+                resume_action=str(
+                    goal.metadata.get("resume_action") or "resume_same_stage"
+                ),
+            )
+            if goal.status is not GoalStatus.PAUSED:
+                goal = self.store.transition_goal(
+                    goal.id,
+                    GoalStatus.PAUSED,
+                    reason="application shutdown preserved an exhausted recovery checkpoint",
+                )
+            self.events.publish(
+                "checkpoint",
+                "Exhausted recovery checkpoint preserved; use /resume after the provider or harness is ready.",
+                paused=True,
+                continues=False,
+                waiting_on="recovery",
+            )
+            return goal
+        if automatic_shutdown and human_boundary:
+            # Closing the app must stop owned processes, but it must not erase
+            # a real user decision boundary or relabel it as an internal
+            # recovery. The durable question/approval is restored exactly on
+            # the next launch and no provider work is replayed.
+            self.events.publish(
+                "checkpoint",
+                "User decision checkpoint preserved across application shutdown.",
+                paused=True,
+                continues=False,
+                waiting_on="user",
+                uncertain_tasks=[],
+                uncertain_actions=[],
+            )
+            return goal
+        if automatic_shutdown and not unsafe_interruption:
+            for action_id, item in recovered_rows.items():
+                if str(item.get("status")) == "uncertain":
+                    self.store.resolve_action(
+                        action_id,
+                        "not_run",
+                        "Application shutdown abandoned a read-only action; it may be recomputed from the checkpoint.",
+                        actor="shutdown-recovery",
+                    )
+            resume_status = (
+                GoalStatus.RUNNING.value
+                if goal.active_plan_revision is not None
+                else GoalStatus.DISCOVERING.value
+            )
+            retry_at = time.time() + 5
+            goal = self.store.update_goal_metadata(
+                goal.id,
+                resume_status=resume_status,
+                waiting_question="",
+                waiting_on="recovery",
+                retry_reason="Application shutdown saved a side-effect-free checkpoint.",
+                retry_after_ms=5_000,
+                retry_not_before=retry_at,
+                auto_retryable=True,
+                shutdown_resume={
+                    "auto_resumable": True,
+                    "retry_not_before": retry_at,
+                    "workspace_mutated": False,
+                },
+            )
+            if goal.status is not GoalStatus.RECOVERING:
+                goal = self.store.transition_goal(
+                    goal.id,
+                    GoalStatus.RECOVERING,
+                    reason="application shutdown saved an auto-resumable checkpoint",
+                )
+            self.events.publish(
+                "checkpoint",
+                "Shutdown checkpoint saved; it will resume automatically on the next app start.",
+                paused=False,
+                continues=True,
+                retry_not_before=retry_at,
+                uncertain_tasks=[],
+                uncertain_actions=[],
+            )
+            return goal
         if goal.status == GoalStatus.RECOVERING:
             resume_status = (
                 GoalStatus.RUNNING.value
@@ -13740,13 +15575,17 @@ class AgentRuntime:
                 goal.id,
                 resume_status=resume_status,
                 waiting_question=(
-                    "Work was interrupted during an action. Inspect uncertain state before /resume; "
+                    f"{reason.capitalize()}. Inspect uncertain state before /resume; "
                     "the harness did not replay it."
                 ),
             )
-            goal = self.store.transition_goal(goal.id, GoalStatus.PAUSED, reason="user interrupted uncertain work")
+            goal = self.store.transition_goal(
+                goal.id,
+                GoalStatus.PAUSED,
+                reason=reason,
+            )
         elif goal.status != GoalStatus.PAUSED:
-            goal = self.pause("user interrupted the current work slice")
+            goal = self.pause(reason)
         self.events.publish(
             "checkpoint",
             "Interrupt checkpoint saved. No unfinished side effect was replayed. Use /resume to continue.",
@@ -13776,6 +15615,9 @@ class AgentRuntime:
         evidence = self.store.list_evidence(goal.id)
         delegations = self.store.list_delegations(goal.id)
         actions = self.store.list_actions(goal.id)
+        open_cycle = self.store.get_open_reasoning_cycle(
+            self.session_id, "coordinator"
+        )
         task_summaries = [] if plan is None else [
             {
                 "id": task.id,
@@ -13894,6 +15736,26 @@ class AgentRuntime:
                 }
                 for item in actions[-20:]
             ],
+            "reasoning_cycle": (
+                {
+                    **open_cycle.to_dict(),
+                    "links": list(
+                        self.store.list_reasoning_cycle_links(open_cycle.id)
+                    ),
+                    "instruction": (
+                        "Execute and verify only this announced step, then close it "
+                        "with assess_step before beginning a dependent step."
+                    ),
+                }
+                if open_cycle is not None
+                else {
+                    "state": "required",
+                    "instruction": (
+                        "Call begin_step before any workspace tool, delegation, task "
+                        "update, plan change, or finish_goal request."
+                    ),
+                }
+            ),
             "limits": {
                 "work_slice_steps": self.config.work_quantum_steps,
                 "max_delegation_depth": self.config.max_delegation_depth,
@@ -14248,6 +16110,12 @@ class AgentRuntime:
     ) -> str:
         if call.name not in _external_schema_map():
             return f"Error: unknown workspace tool '{call.name}'"
+        open_cycle = self.store.get_open_reasoning_cycle(self.session_id, actor)
+        if open_cycle is not None and open_cycle.action_count >= 3:
+            return (
+                f"Error: reasoning cycle {open_cycle.id} already used three actions; "
+                "assess_step must close it before more work."
+            )
         goal = self.store.get_goal(goal.id)
         active_task_label = str(task_id or "")
         active_plan = self.store.get_latest_plan(goal.id)
@@ -14471,6 +16339,16 @@ class AgentRuntime:
                 risk=risk,
                 mutating=call.name in MUTATING_TOOLS,
             )
+            cycle_error = self._reasoning_cycle_action(
+                goal,
+                actor_id=actor,
+                entity_kind="action",
+                entity_id=action_id,
+                relation="attempted",
+            )
+            if cycle_error is not None:
+                self.store.complete_action(action_id, cycle_error, status="failed")
+                return cycle_error
             result = (
                 "Approval could not be collected; the action was not executed."
                 if approval_error
@@ -14504,6 +16382,16 @@ class AgentRuntime:
             risk=risk,
             mutating=call.name in MUTATING_TOOLS,
         )
+        cycle_error = self._reasoning_cycle_action(
+            goal,
+            actor_id=actor,
+            entity_kind="action",
+            entity_id=action_id,
+            relation="executed",
+        )
+        if cycle_error is not None:
+            self.store.complete_action(action_id, cycle_error, status="failed")
+            return cycle_error
         self.store.update_goal_metadata(
             goal.id,
             last_tool=call.name,
@@ -15043,10 +16931,33 @@ class AgentRuntime:
                 payload={"fingerprint": signature.fingerprint, "domain": domain.value, "operation": call.name},
             )
         self._watchdog.record(scoped_name, args, result)
-        if str(actor).startswith("delegation_"):
+        rescued_cycle = self.store.get_open_reasoning_cycle(self.session_id, actor)
+        if (
+            rescued_cycle is not None
+            and rescued_cycle.target.startswith("harness_protocol_rescue:")
+        ):
+            self._harness_complete_reasoning_cycle(
+                goal,
+                actor_id=actor,
+                observed_result=redact_text(result, 2_000),
+                evidence_ref=f"action:{action_id}",
+                verdict="failed" if result.startswith("Error:") else "confirmed",
+                next_decision=(
+                    "Use the failure receipt to choose a materially different next strategy."
+                    if result.startswith("Error:")
+                    else "Continue from the accepted checkpoint using this recorded receipt."
+                ),
+            )
+        if actor != "planner":
             result = (
                 f"{result}\n\n[HARNESS_REF action:{action_id}; "
-                "cite this exact ref in return_work.claims.evidence_refs]"
+                "cite this exact ref in assess_step evidence_refs"
+                + (
+                    " and return_work.claims.evidence_refs"
+                    if str(actor).startswith("delegation_")
+                    else ""
+                )
+                + "]"
             )
         return result
 
@@ -16542,14 +18453,102 @@ class AgentRuntime:
                 conversation.append(turn.to_message())
                 for call in turn.tool_calls:
                     self.events.publish("tool_call", call.name, args=redact_data(call.args), actor=delegation.id)
-                    if call.name == "return_work":
+                    if call.name == "begin_step":
                         try:
+                            step_args = validate_control_call(call.name, call.args)
+                            parent_cycle = self.store.get_open_reasoning_cycle(
+                                self.session_id,
+                                parent_id or "coordinator",
+                            )
+                            result = self._begin_reasoning_step(
+                                goal,
+                                plan,
+                                step_args,
+                                actor_id=delegation.id,
+                                actor_kind="worker",
+                                parent_cycle_id=(parent_cycle.id if parent_cycle else None),
+                            )
+                        except (ControlValidationError, StateStoreError, ValueError) as exc:
+                            result = f"Error: invalid begin_step request: {redact_text(exc, 1_000)}"
+                    elif call.name == "assess_step":
+                        try:
+                            step_args = validate_control_call(call.name, call.args)
+                            result = self._assess_reasoning_step(
+                                goal,
+                                step_args,
+                                actor_id=delegation.id,
+                            )
+                        except (ControlValidationError, StateStoreError, ValueError) as exc:
+                            result = f"Error: invalid assess_step request: {redact_text(exc, 1_000)}"
+                    elif call.name == "return_work":
+                        try:
+                            cycle_error = self._reasoning_cycle_action(
+                                goal,
+                                actor_id=delegation.id,
+                                entity_kind="control_call",
+                                entity_id=call.id,
+                                relation="reported",
+                            )
+                            if cycle_error is not None:
+                                raise ControlValidationError(cycle_error)
+                            open_cycle = self.store.get_open_reasoning_cycle(
+                                self.session_id, delegation.id
+                            )
+                            if (
+                                open_cycle is not None
+                                and open_cycle.target.startswith(
+                                    "harness_protocol_rescue:"
+                                )
+                            ):
+                                self._harness_complete_reasoning_cycle(
+                                    goal,
+                                    actor_id=delegation.id,
+                                    observed_result=(
+                                        "Worker submitted a structured report without a prior public cycle; "
+                                        "the report remains subject to independent evidence review."
+                                    ),
+                                    evidence_ref=f"control_call:{call.id}",
+                                    verdict="partial",
+                                    next_decision=(
+                                        "Coordinator must independently verify every worker claim."
+                                    ),
+                                )
+                                open_cycle = None
+                            completed_cycles = self.store.list_reasoning_cycles(
+                                self.session_id, goal_id=goal.id
+                            )
+                            actor_completed = any(
+                                item.actor_id == delegation.id
+                                and item.state in {
+                                    ReasoningCycleState.CONFIRMED,
+                                    ReasoningCycleState.PARTIAL,
+                                    ReasoningCycleState.FAILED,
+                                }
+                                for item in completed_cycles
+                            )
+                            if open_cycle is not None:
+                                raise ControlValidationError(
+                                    f"assess_step must close cycle {open_cycle.id} before return_work"
+                                )
+                            if not actor_completed:
+                                raise ControlValidationError(
+                                    "worker must complete at least one begin_step → action → assess_step cycle"
+                                )
                             report = validate_control_call(call.name, call.args)
                             result = "Structured worker report accepted."
                         except ControlValidationError as exc:
                             result = f"Error: invalid worker report: {exc}"
                     elif call.name == "delegate_task" and "delegate_task" in allowed:
                         try:
+                            cycle_error = self._reasoning_cycle_action(
+                                goal,
+                                actor_id=delegation.id,
+                                entity_kind="control_call",
+                                entity_id=call.id,
+                                relation="delegated",
+                            )
+                            if cycle_error is not None:
+                                raise ControlValidationError(cycle_error)
                             child_args = validate_control_call(call.name, call.args)
                             child = self._delegate(goal, plan, child_args, parent_id=delegation.id, depth=depth + 1)
                             result = json.dumps(child, ensure_ascii=False)
@@ -16570,7 +18569,12 @@ class AgentRuntime:
         except Exception as exc:
             error = f"{type(exc).__name__}: {redact_text(exc, 1_000)}"
             self.store.transition_delegation(delegation.id, DelegationStatus.FAILED, error=error)
-            report = {"outcome": "blocked", "summary": error, "evidence": []}
+            report = {
+                "outcome": "blocked",
+                "summary": error,
+                "evidence": [],
+                "delegation_id": delegation.id,
+            }
             self._record_normal_worker_observation(
                 goal=goal,
                 plan=plan,
@@ -16681,6 +18685,7 @@ class AgentRuntime:
             result_summary=redact_text(report["summary"], 4_000),
             error=None if status == DelegationStatus.COMPLETED else redact_text(report["summary"], 1_000),
         )
+        report = {**report, "delegation_id": delegation.id}
         for item in report.get("evidence", []):
             self.store.add_evidence(
                 goal_id=goal.id,
@@ -16930,6 +18935,11 @@ class AgentRuntime:
         review_steps_override: int | None = None,
     ) -> dict[str, Any] | None:
         role = SpecialistReviewRole(specialist_role) if specialist_role is not None else None
+        reviewer_actor = (
+            f"specialist-review:{role.value}"
+            if role is not None
+            else "independent-reviewer"
+        )
         goal_level_evidence = [
             item
             for item in self.store.list_evidence(goal.id)
@@ -17047,7 +19057,8 @@ class AgentRuntime:
         verdict_schemas = [
             schema
             for schema in REVIEWER_SCHEMAS
-            if schema.get("function", {}).get("name") == "submit_review"
+            if schema.get("function", {}).get("name")
+            in {"begin_step", "assess_step", "submit_review"}
         ]
         review_steps = max(
             1,
@@ -17089,17 +19100,44 @@ class AgentRuntime:
                 conversation,
                 verdict_schemas if final_verdict_turn else inspection_schemas,
                 specialist_system,
-                actor=(
-                    f"specialist-review:{role.value}"
-                    if role is not None
-                    else "independent-reviewer"
-                ),
+                actor=reviewer_actor,
                 step=step,
             )
             conversation.append(turn.to_message())
             for call in turn.tool_calls:
-                if call.name == "submit_review":
+                if call.name == "begin_step":
                     try:
+                        cycle_args = validate_control_call(call.name, call.args)
+                        result = self._begin_reasoning_step(
+                            goal,
+                            plan,
+                            cycle_args,
+                            actor_id=reviewer_actor,
+                            actor_kind="reviewer",
+                        )
+                    except (ControlValidationError, StateStoreError, ValueError) as exc:
+                        result = f"Error: invalid begin_step request: {redact_text(exc, 1_000)}"
+                elif call.name == "assess_step":
+                    try:
+                        cycle_args = validate_control_call(call.name, call.args)
+                        result = self._assess_reasoning_step(
+                            goal,
+                            cycle_args,
+                            actor_id=reviewer_actor,
+                        )
+                    except (ControlValidationError, StateStoreError, ValueError) as exc:
+                        result = f"Error: invalid assess_step request: {redact_text(exc, 1_000)}"
+                elif call.name == "submit_review":
+                    try:
+                        cycle_error = self._reasoning_cycle_action(
+                            goal,
+                            actor_id=reviewer_actor,
+                            entity_kind="control_call",
+                            entity_id=call.id,
+                            relation="reviewed",
+                        )
+                        if cycle_error is not None:
+                            raise ControlValidationError(cycle_error)
                         verdict = validate_control_call(call.name, call.args)
                         if verdict["verdict"] == "pass" and verdict["issues"]:
                             result = "Error: a passing verdict cannot include unresolved issues."
@@ -17110,18 +19148,47 @@ class AgentRuntime:
                                 "Error: pass must explicitly cover every accepted task in checked_task_ids."
                             )
                         else:
+                            self._harness_complete_reasoning_cycle(
+                                goal,
+                                actor_id=reviewer_actor,
+                                observed_result=(
+                                    "Completion review accepted with verdict "
+                                    f"{verdict.get('verdict')}."
+                                ),
+                                evidence_ref=f"control_call:{call.id}",
+                                verdict="confirmed",
+                                next_decision=(
+                                    "Advance the accepted completion through the remaining gates."
+                                    if verdict.get("verdict") == "pass"
+                                    else "Route the evidence-backed findings to a repair revision."
+                                ),
+                            )
                             conversation.append({"role": "tool", "id": call.id, "name": call.name, "content": "Review verdict accepted."})
                             return verdict
                     except ControlValidationError as exc:
                         result = f"Error: invalid review verdict: {exc}"
                 elif call.name == "inspect_task":
                     try:
+                        cycle_error = self._reasoning_cycle_action(
+                            goal,
+                            actor_id=reviewer_actor,
+                            entity_kind="control_call",
+                            entity_id=call.id,
+                            relation="inspected",
+                        )
+                        if cycle_error is not None:
+                            raise ControlValidationError(cycle_error)
                         inspect_args = validate_control_call(call.name, call.args)
                         result = self._inspect_task(goal, plan, inspect_args)
                     except ControlValidationError as exc:
                         result = f"Error: invalid task inspection: {exc}"
                 elif call.name in READ_ONLY_TOOLS:
-                    result = self._execute_workspace_tool(goal, call, task_id=None, actor="reviewer")
+                    result = self._execute_workspace_tool(
+                        goal,
+                        call,
+                        task_id=None,
+                        actor=reviewer_actor,
+                    )
                 else:
                     result = f"Error: final review cannot use '{call.name}'."
                 conversation.append({"role": "tool", "id": call.id, "name": call.name, "content": result})
@@ -17691,32 +19758,413 @@ class AgentRuntime:
             "explicit approval."
         )
 
+    def _begin_reasoning_step(
+        self,
+        goal: Goal,
+        plan: Plan | None,
+        args: Mapping[str, Any],
+        *,
+        actor_id: str,
+        actor_kind: str,
+        parent_cycle_id: str | None = None,
+    ) -> str:
+        """Persist one public decision boundary without storing private reasoning."""
+
+        current = self.store.get_open_reasoning_cycle(self.session_id, actor_id)
+        if current is not None:
+            return (
+                "Error: finish the current reasoning step with assess_step before "
+                f"announcing another step (cycle_id={current.id}, state={current.state.value})."
+            )
+        cycle = self.store.create_reasoning_cycle(
+            session_id=self.session_id,
+            goal_id=goal.id,
+            plan_revision=plan.revision if plan is not None else goal.active_plan_revision,
+            task_id=(self._current_task_id(plan) if plan is not None else None),
+            parent_cycle_id=parent_cycle_id,
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            intent=str(args["intent"]),
+            basis=str(args["basis"]),
+            expected_evidence=str(args["expected_evidence"]),
+            verification_strategy=str(args["verification_strategy"]),
+            execution_mode=str(args["execution_mode"]),
+            target=str(args.get("target") or ""),
+        )
+        self.events.publish(
+            "reasoning_cycle.started",
+            cycle.intent,
+            cycle_id=cycle.id,
+            actor=actor_id,
+            actor_kind=actor_kind,
+            task_id=cycle.task_id,
+            basis=cycle.basis,
+            expected_evidence=cycle.expected_evidence,
+            verification_strategy=cycle.verification_strategy,
+            phase="reasoning",
+            state=cycle.state.value,
+        )
+        return json.dumps(
+            {
+                "accepted": True,
+                "cycle_id": cycle.id,
+                "state": cycle.state.value,
+                "instruction": (
+                    "Execute only the announced logical step. Use at most three tightly "
+                    "coupled actions, collect the declared evidence, then call assess_step."
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    def _reasoning_cycle_action(
+        self,
+        goal: Goal,
+        *,
+        actor_id: str,
+        entity_kind: str,
+        entity_id: str,
+        relation: str,
+    ) -> str | None:
+        """Bind an actual action to the actor's announced cycle."""
+
+        cycle = self.store.get_open_reasoning_cycle(self.session_id, actor_id)
+        if cycle is None:
+            # Repair an omitted public protocol envelope without inventing
+            # product semantics, paths, or a success claim. The announcement
+            # is durable before the requested action is allowed to execute.
+            plan = self.store.get_latest_plan(goal.id)
+            actor_kind = (
+                "planner" if actor_id == "planner"
+                else "reviewer" if "critic" in actor_id or "review" in actor_id
+                else "worker" if actor_id.startswith("delegation")
+                else "coordinator"
+            )
+            cycle = self.store.create_reasoning_cycle(
+                session_id=self.session_id,
+                goal_id=goal.id,
+                plan_revision=(plan.revision if plan is not None else goal.active_plan_revision),
+                task_id=(self._current_task_id(plan) if plan is not None else None),
+                actor_kind=actor_kind,
+                actor_id=actor_id,
+                intent=f"Execute the requested {entity_kind} operation at the current checkpoint.",
+                basis=(
+                    f"The model selected the advertised {relation} operation; the harness repaired "
+                    "the missing public begin_step envelope without changing its arguments."
+                ),
+                expected_evidence=f"A durable {entity_kind} receipt linked to {entity_id}.",
+                verification_strategy=(
+                    "Inspect the authoritative harness result and classify it before advancing."
+                ),
+                execution_mode="delegate" if relation == "delegated" else "direct",
+                target=f"harness_protocol_rescue:{entity_kind}:{entity_id}",
+            )
+            self.store.append_event(
+                "reasoning_cycle.protocol_repaired",
+                goal_id=goal.id,
+                entity_type="reasoning_cycle",
+                entity_id=cycle.id,
+                payload={
+                    "actor": actor_id,
+                    "entity_kind": entity_kind,
+                    "entity_id": entity_id,
+                    "relation": relation,
+                    "semantic_fabrication": False,
+                },
+            )
+            self.events.publish(
+                "reasoning_cycle.started",
+                cycle.intent,
+                cycle_id=cycle.id,
+                actor=actor_id,
+                actor_kind=actor_kind,
+                phase="reasoning",
+                state=cycle.state.value,
+                protocol_repaired=True,
+            )
+        if cycle.goal_id not in {None, goal.id}:
+            return "Error: the open reasoning step belongs to a different durable goal."
+        if cycle.state is ReasoningCycleState.VERIFYING:
+            return "Error: this reasoning step is awaiting assess_step; no further action may run."
+        try:
+            self.store.transition_reasoning_cycle(
+                cycle.id,
+                ReasoningCycleState.EXECUTING,
+                increment_actions=True,
+            )
+        except StateStoreError as exc:
+            return f"Error: reasoning step action rejected: {redact_text(exc, 1_000)}"
+        self.store.link_reasoning_cycle(
+            cycle.id,
+            entity_kind,
+            entity_id,
+            relation=relation,
+        )
+        return None
+
+    def _harness_complete_reasoning_cycle(
+        self,
+        goal: Goal,
+        *,
+        actor_id: str,
+        observed_result: str,
+        evidence_ref: str,
+        verdict: str = "confirmed",
+        next_decision: str = "continue from the accepted checkpoint",
+    ) -> None:
+        """Close a terminal contract action after deterministic harness validation.
+
+        Proposal and verdict tools are themselves validated by the harness and do
+        not create a workspace Evidence row.  Their stable linked call id is the
+        public receipt.  This helper never closes a mutation cycle; mutations
+        still require fresh independent tool evidence through ``assess_step``.
+        """
+
+        cycle = self.store.get_open_reasoning_cycle(self.session_id, actor_id)
+        if cycle is None:
+            return
+        linked = self.store.list_reasoning_cycle_links(cycle.id)
+        linked_ids = {str(item["entity_id"]) for item in linked}
+        raw_ref = str(evidence_ref).split(":", 1)[-1]
+        if raw_ref not in linked_ids:
+            return
+        if cycle.state is ReasoningCycleState.EXECUTING:
+            self.store.transition_reasoning_cycle(
+                cycle.id,
+                ReasoningCycleState.VERIFYING,
+                observed_result=observed_result,
+                evidence_refs=(evidence_ref,),
+            )
+        terminal = {
+            "confirmed": ReasoningCycleState.CONFIRMED,
+            "partial": ReasoningCycleState.PARTIAL,
+            "failed": ReasoningCycleState.FAILED,
+        }[verdict]
+        completed = self.store.transition_reasoning_cycle(
+            cycle.id,
+            terminal,
+            observed_result=observed_result,
+            evidence_refs=(evidence_ref,),
+            verdict=verdict,
+            next_decision=next_decision,
+        )
+        self.events.publish(
+            "reasoning_cycle.completed",
+            completed.observed_result,
+            cycle_id=completed.id,
+            actor=actor_id,
+            phase="reasoning",
+            state=completed.state.value,
+            verdict=completed.verdict,
+            evidence_refs=list(completed.evidence_refs),
+            next_decision=completed.next_decision,
+        )
+
+    def _evidence_for_reasoning_ref(
+        self,
+        goal: Goal,
+        reference: str,
+    ) -> Evidence | None:
+        normalized = str(reference).strip()
+        raw = normalized.split(":", 1)[1] if normalized.startswith("evidence:") else normalized
+        for item in self.store.list_evidence(goal.id):
+            if raw == item.id:
+                return item
+            action_id = str(item.data.get("action_id") or "")
+            if raw == action_id or normalized == f"action:{action_id}":
+                return item
+            delegation_id = str(item.data.get("delegation_id") or "")
+            if raw == delegation_id or normalized == f"delegation:{delegation_id}":
+                return item
+        return None
+
+    def _assess_reasoning_step(
+        self,
+        goal: Goal,
+        args: Mapping[str, Any],
+        *,
+        actor_id: str,
+    ) -> str:
+        cycle = self.store.get_open_reasoning_cycle(self.session_id, actor_id)
+        if cycle is None:
+            return "Error: there is no open reasoning step to assess."
+        if str(args["cycle_id"]) != cycle.id:
+            return f"Error: assess_step must close the current cycle_id={cycle.id}."
+        if cycle.action_count < 1:
+            return "Error: a reasoning step cannot be assessed before an action or review operation."
+
+        references = tuple(str(item).strip() for item in args["evidence_refs"] if str(item).strip())
+        linked = self.store.list_reasoning_cycle_links(cycle.id)
+        linked_ids = {str(item["entity_id"]) for item in linked}
+        evidence_items = tuple(
+            item for item in (self._evidence_for_reasoning_ref(goal, ref) for ref in references)
+            if item is not None
+        )
+        direct_refs = {
+            ref.split(":", 1)[1] if ":" in ref else ref for ref in references
+        }
+        if not evidence_items and not (direct_refs & linked_ids):
+            return (
+                "Error: assess_step evidence_refs do not resolve to evidence or actions "
+                "from the current reasoning step."
+            )
+
+        linked_actions = {
+            str(item["entity_id"])
+            for item in linked
+            if str(item["entity_kind"]) in {"action", "session_action"}
+        }
+        action_rows = {
+            str(item.get("id")): item
+            for item in self.store.list_actions(goal.id)
+            if str(item.get("id")) in linked_actions
+        }
+        mutated = any(bool(item.get("mutating")) for item in action_rows.values())
+        target_verdict = str(args["verdict"])
+        if target_verdict == "confirmed" and mutated:
+            current_sequence = int(
+                self.store.get_goal(goal.id).metadata.get("mutation_sequence", 0) or 0
+            )
+            independent = any(
+                item.verified
+                and str(item.data.get("tool") or "") not in MUTATING_TOOLS
+                and int(item.data.get("mutation_sequence", -1) or 0) == current_sequence
+                for item in evidence_items
+            )
+            if not independent:
+                return (
+                    "Error: a mutating reasoning step needs fresh independent verification "
+                    "after the latest mutation before verdict=confirmed."
+                )
+
+        if cycle.state is ReasoningCycleState.EXECUTING:
+            self.store.transition_reasoning_cycle(
+                cycle.id,
+                ReasoningCycleState.VERIFYING,
+                observed_result=str(args["observed_result"]),
+                evidence_refs=references,
+            )
+        terminal = {
+            "confirmed": ReasoningCycleState.CONFIRMED,
+            "partial": ReasoningCycleState.PARTIAL,
+            "failed": ReasoningCycleState.FAILED,
+        }[target_verdict]
+        completed = self.store.transition_reasoning_cycle(
+            cycle.id,
+            terminal,
+            observed_result=str(args["observed_result"]),
+            evidence_refs=references,
+            verdict=target_verdict,
+            next_decision=str(args["next_decision"]),
+        )
+        self.events.publish(
+            "reasoning_cycle.completed",
+            completed.observed_result,
+            cycle_id=completed.id,
+            actor=actor_id,
+            phase="reasoning",
+            state=completed.state.value,
+            verdict=completed.verdict,
+            evidence_refs=list(completed.evidence_refs),
+            next_decision=completed.next_decision,
+        )
+        return json.dumps(
+            {
+                "accepted": True,
+                "cycle_id": completed.id,
+                "state": completed.state.value,
+                "next_decision": completed.next_decision,
+            },
+            ensure_ascii=False,
+        )
+
     def _handle_control_call(self, goal: Goal, plan: Plan, call: ToolCall) -> str:
         try:
             args = validate_control_call(call.name, call.args)
         except ControlValidationError as exc:
             return f"Error: invalid {call.name} request: {exc}"
         try:
+            if call.name == "begin_step":
+                return self._begin_reasoning_step(
+                    goal,
+                    plan,
+                    args,
+                    actor_id="coordinator",
+                    actor_kind="coordinator",
+                )
+            if call.name == "assess_step":
+                return self._assess_reasoning_step(
+                    goal,
+                    args,
+                    actor_id="coordinator",
+                )
+            cycle_error = self._reasoning_cycle_action(
+                goal,
+                actor_id="coordinator",
+                entity_kind="control_call",
+                entity_id=call.id,
+                relation="executed",
+            )
+            if cycle_error is not None:
+                return cycle_error
+            def finish_control(result: str) -> str:
+                cycle = self.store.get_open_reasoning_cycle(
+                    self.session_id, "coordinator"
+                )
+                if (
+                    cycle is not None
+                    and cycle.target.startswith("harness_protocol_rescue:")
+                ):
+                    self._harness_complete_reasoning_cycle(
+                        goal,
+                        actor_id="coordinator",
+                        observed_result=redact_text(result, 2_000),
+                        evidence_ref=f"control_call:{call.id}",
+                        verdict="failed" if result.startswith("Error:") else "confirmed",
+                        next_decision=(
+                            "Choose a materially different action from the failure receipt."
+                            if result.startswith("Error:")
+                            else "Continue from the accepted checkpoint."
+                        ),
+                    )
+                return result
             if call.name == "update_task":
-                return self._control_update_task(goal, plan, args)
+                return finish_control(self._control_update_task(goal, plan, args))
             if call.name == "record_memory":
-                return self._record_memory(goal, plan, args)
+                return finish_control(self._record_memory(goal, plan, args))
             if call.name == "inspect_task":
-                return self._inspect_task(goal, plan, args)
+                return finish_control(self._inspect_task(goal, plan, args))
             if call.name == "request_user":
-                return self._request_user(goal, args)
+                return finish_control(self._request_user(goal, args))
             if call.name == "delegate_task":
-                return json.dumps(self._delegate(goal, plan, args), ensure_ascii=False)
+                report = self._delegate(goal, plan, args)
+                delegation_id = str(report.get("delegation_id") or "")
+                if delegation_id:
+                    cycle = self.store.get_open_reasoning_cycle(
+                        self.session_id, "coordinator"
+                    )
+                    if cycle is not None:
+                        self.store.link_reasoning_cycle(
+                            cycle.id,
+                            "delegation",
+                            delegation_id,
+                            relation="delegated",
+                        )
+                return finish_control(json.dumps(report, ensure_ascii=False))
             if call.name == "propose_plan_change":
                 new_plan = self.revise_plan(
                     reason=args["reason"],
                     add=args["tasks"],
                     proposed_by="coordinator",
                 )
-                return f"Plan r{new_plan.revision} proposed. Execution paused for user approval."
+                return finish_control(
+                    f"Plan r{new_plan.revision} proposed. Execution paused for user approval."
+                )
             if call.name == "finish_goal":
-                return self._finish_goal(goal, plan, args)
-            return f"Error: control tool '{call.name}' is unavailable in coordinator mode."
+                return finish_control(self._finish_goal(goal, plan, args))
+            return finish_control(
+                f"Error: control tool '{call.name}' is unavailable in coordinator mode."
+            )
         except (
             DomainError,
             RuntimeErrorBase,
@@ -18192,8 +20640,19 @@ class AgentRuntime:
                     current, retrying = self._schedule_provider_retry(
                         self.store.get_goal(goal.id),
                         f"provider unavailable after bounded transport retries: {redact_text(exc, 500)}",
+                        requires_user=self._provider_failure_requires_user(exc),
                     )
-                    self.events.publish("error", str(exc))
+                    self.events.publish(
+                        "warning" if retrying else "error",
+                        (
+                            "Provider request failed; the saved stage is recovering automatically."
+                            if retrying
+                            else str(exc)
+                        ),
+                        recovering=retrying,
+                        continues=retrying,
+                        waiting_on="provider",
+                    )
                     return self._decorate_slice_result(SliceResult(
                         current.status.value,
                         (
@@ -18203,7 +20662,7 @@ class AgentRuntime:
                         ),
                         completed_steps,
                         needs_user=not retrying,
-                        phase="retrying" if retrying else "paused",
+                        phase="recovering" if retrying else "paused",
                         reason=str(current.metadata.get("retry_reason") or current.metadata.get("waiting_question") or str(exc)),
                         waiting_on="provider",
                         resume_action="Retry" if not retrying else "",
@@ -18407,12 +20866,42 @@ class AgentRuntime:
                     no_progress_slices=stalled,
                 )
                 if made_progress:
+                    recovery_attempt_id = str(
+                        current.metadata.get("recovery_attempt_id") or ""
+                    )
+                    if recovery_attempt_id:
+                        running_attempt = next(
+                            (
+                                item
+                                for item in self.store.list_recovery_attempts(
+                                    self.session_id, limit=500
+                                )
+                                if item.id == recovery_attempt_id
+                                and item.outcome is RecoveryAttemptOutcome.RUNNING
+                            ),
+                            None,
+                        )
+                        if running_attempt is not None:
+                            self.store.complete_recovery_attempt(
+                                running_attempt.id,
+                                RecoveryAttemptOutcome.RECOVERED,
+                                output_fingerprint=workflow_fingerprint(
+                                    self._durable_progress_snapshot(goal.id)
+                                ),
+                            )
                     current = self.store.update_goal_metadata(
                         goal.id,
                         consecutive_retries=0,
                         retry_reason="",
                         retry_after_ms=0,
+                        retry_not_before=None,
                         auto_retryable=False,
+                        recovery_attempt_id="",
+                        recovery_strategy="",
+                        recovery_duplicate_suppressed=False,
+                        recovery_external_state_fingerprint="",
+                        provider_recovery={},
+                        harness_recovery={},
                     )
                 else:
                     current = self._schedule_goal_retry(
@@ -18570,7 +21059,11 @@ class AgentRuntime:
                     # Auto boundary (most commonly the plan itself). Re-read the
                     # durable state and resolve that boundary in the next pass.
                     continue
-            if goal.status is GoalStatus.PAUSED and bool(
+            if goal.status in {
+                GoalStatus.BLOCKED,
+                GoalStatus.PAUSED,
+                GoalStatus.RECOVERING,
+            } and bool(
                 goal.metadata.get("auto_retryable")
             ):
                 self.wait_for_scheduled_retry()
@@ -18579,7 +21072,11 @@ class AgentRuntime:
                 except RuntimeErrorBase:
                     current = self.active_goal()
                     if current is None or not (
-                        current.status is GoalStatus.PAUSED
+                        current.status in {
+                            GoalStatus.BLOCKED,
+                            GoalStatus.PAUSED,
+                            GoalStatus.RECOVERING,
+                        }
                         and current.metadata.get("auto_retryable")
                     ):
                         raise
@@ -19235,6 +21732,16 @@ class AgentRuntime:
                 "Error: tool preflight: " + applicability_error,
                 error_code="precondition",
             ), ()
+        terminal_only = bool(getattr(self, "terminal_only", False)) or str(os.getenv("GA3BAD_TERMINAL_ONLY") or "").strip().casefold() in {
+            "1", "true", "yes", "on",
+        }
+        if terminal_only:
+            # Terminal launches still perform headless preview/browser work for
+            # verification, but never open a visible tab as a side effect.
+            if call.name == "preview_html" and bool(args.get("open_browser", True)):
+                args = {**args, "open_browser": False}
+            elif call.name == "browser_open" and bool(args.get("visible", True)):
+                args = {**args, "visible": False}
         risk = spec.risk
         normal_requirement = tools.requires_approval(call.name, args)
         needs_approval = (

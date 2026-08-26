@@ -789,7 +789,7 @@ class SemanticCoreV14Tests(unittest.TestCase):
                 successful_inspection_ids=frozenset({"I001", "I002"}),
             )
 
-    def test_duplicate_invalid_plan_outputs_create_resumable_contract_checkpoint(self) -> None:
+    def test_duplicate_invalid_plan_outputs_create_auto_recovering_contract_checkpoint(self) -> None:
         invalid = {
             "tool_calls": [
                 {
@@ -814,7 +814,9 @@ class SemanticCoreV14Tests(unittest.TestCase):
                 )
                 self.assertIsNone(runtime.start_goal("Inspect and fix the parser."))
                 goal = runtime.active_goal()
-                self.assertEqual(goal.status, GoalStatus.PAUSED)
+                self.assertEqual(goal.status, GoalStatus.RECOVERING)
+                self.assertTrue(goal.metadata["auto_retryable"])
+                self.assertEqual(goal.metadata["waiting_question"], "")
                 checkpoints = [
                     event
                     for event in store.list_recent_events(goal.id, limit=100)
@@ -826,6 +828,9 @@ class SemanticCoreV14Tests(unittest.TestCase):
                     "contract_incompatibility",
                 )
                 self.assertTrue(checkpoints[-1].payload["resumable"])
+                self.assertTrue(
+                    goal.metadata["workflow_stage_checkpoint"]["auto_resumable"]
+                )
             finally:
                 store.close()
 
@@ -1009,7 +1014,9 @@ class SemanticCoreV14Tests(unittest.TestCase):
                 )
                 self.assertIsNone(runtime.start_goal(request))
                 goal = runtime.active_goal()
-                self.assertEqual(goal.status, GoalStatus.PAUSED)
+                self.assertEqual(goal.status, GoalStatus.RECOVERING)
+                self.assertTrue(goal.metadata["auto_retryable"])
+                self.assertEqual(goal.metadata["waiting_question"], "")
                 self.assertIsNone(goal.active_plan_revision)
                 checkpoints = [
                     event
@@ -1101,7 +1108,7 @@ class SemanticCoreV14Tests(unittest.TestCase):
                 try:
                     self.assertEqual(
                         connection.execute("PRAGMA user_version").fetchone()[0],
-                        17,
+                        18,
                     )
                 finally:
                     connection.close()

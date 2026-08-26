@@ -39,7 +39,12 @@ from agent.runtime import (
 from agent.sandbox import DockerSandbox, PermissionAdapter
 from agent.store import StateStore
 from agent.testing import ScriptedProvider, semantic_goal_intake, semantic_turn
-from agent.local_provider import ModelCapabilityProfile
+from agent.local_provider import (
+    ModelCapabilityProfile,
+    ProviderDiagnostic,
+    ProviderFailureKind,
+    ProviderRequestError,
+)
 from agent import tools as agent_tools
 from agent.ui import ConsoleUI
 
@@ -301,6 +306,77 @@ class RuntimeTestCase(unittest.TestCase):
 
 
 class SleepModeTests(RuntimeTestCase):
+    def test_model_selection_and_successful_use_are_persisted_separately(self):
+        first_descriptor = ModelDescriptor(
+            provider="ollama",
+            model="model-a",
+            execution_class=ExecutionClass.LOCAL,
+            capabilities=("tools",),
+        )
+        runtime = AgentRuntime(
+            ScriptedProvider(["usable response"], model="model-a"),
+            self.store,
+            self.workspace,
+            config=self.config,
+            model_descriptor=first_descriptor,
+            session_id="model-use-state",
+        )
+        try:
+            selected = self.store.get_workflow_session(runtime.session_id)["state"][
+                "model_use"
+            ]
+            self.assertEqual(selected["state"], "selected")
+            self.assertFalse(selected["has_successful_response"])
+
+            runtime._provider_call_with_watchdog(
+                (),
+                (),
+                "Return one short response.",
+                actor="model-use-test",
+                stream_text=False,
+            )
+            used = self.store.get_workflow_session(runtime.session_id)["state"][
+                "model_use"
+            ]
+            self.assertEqual(used["state"], "response_received")
+            self.assertTrue(used["has_successful_response"])
+            self.assertEqual(used["successful_responses"], 1)
+
+            second_descriptor = ModelDescriptor(
+                provider="ollama",
+                model="model-b",
+                execution_class=ExecutionClass.LOCAL,
+                capabilities=("tools",),
+            )
+            runtime.replace_provider(
+                ScriptedProvider([RuntimeError("runner unavailable")], model="model-b"),
+                second_descriptor,
+            )
+            switched = self.store.get_workflow_session(runtime.session_id)["state"][
+                "model_use"
+            ]
+            self.assertEqual(switched["state"], "selected")
+            self.assertFalse(switched["has_successful_response"])
+            with self.assertRaisesRegex(RuntimeError, "runner unavailable"):
+                runtime._provider_call_with_watchdog(
+                    (),
+                    (),
+                    "Return one short response.",
+                    actor="model-use-test",
+                    stream_text=False,
+                )
+            failed = self.store.get_workflow_session(runtime.session_id)["state"][
+                "model_use"
+            ]
+            self.assertEqual(failed["state"], "request_failed")
+            self.assertFalse(failed["has_successful_response"])
+            event_types = [event.event_type for event in self.store.list_events()]
+            self.assertIn("model.selected", event_types)
+            self.assertIn("provider.request_succeeded", event_types)
+            self.assertIn("provider.request_failed", event_types)
+        finally:
+            runtime.close()
+
     def test_fresh_session_does_not_inherit_another_sessions_ultra_run(self):
         historical_session = "historical-session"
         historical_runtime = AgentRuntime(
@@ -348,6 +424,7 @@ class SleepModeTests(RuntimeTestCase):
                     "DELETE FROM workflow_sessions WHERE id=?",
                     (runtime.session_id,),
                 )
+            self.assertEqual(runtime.interaction_mode.value, "working")
             snapshot = runtime.workflow_runtime_snapshot()
             self.assertEqual(snapshot.phase, "ready")
             recreated = self.store.get_workflow_session(runtime.session_id)
@@ -518,6 +595,61 @@ class SleepModeTests(RuntimeTestCase):
         self.assertEqual(runtime.model_descriptor.provider, "ollama")
         self.assertEqual(runtime.model_name, "local-coder")
 
+    def test_cloud_to_local_continuation_requires_exhausted_durable_recovery(self):
+        cloud_descriptor = ModelDescriptor(
+            provider="openai",
+            model="cloud-primary",
+            execution_class=ExecutionClass.CLOUD,
+            capabilities=("tools", "structured_output"),
+        )
+        runtime = AgentRuntime(
+            ScriptedProvider(
+                [inspect_call(), plan_call(), plan_pass()],
+                model="cloud-primary",
+            ),
+            self.store,
+            self.workspace,
+            config=self.config,
+            model_descriptor=cloud_descriptor,
+        )
+        local_descriptor = ModelDescriptor(
+            provider="ollama",
+            model="local-coder",
+            execution_class=ExecutionClass.LOCAL,
+            capabilities=("tools", "structured_output"),
+        )
+        local_provider = ScriptedProvider([], model="local-coder")
+
+        plan = runtime.start_goal("Build through the durable cloud workflow")
+        runtime.approve_plan(plan.revision)
+        with self.assertRaisesRegex(
+            RuntimeStateError,
+            "local continuation is not available yet",
+        ):
+            runtime.continue_with_local_model(local_provider, local_descriptor)
+
+        for _ in range(4):
+            runtime._schedule_goal_retry(
+                runtime.active_goal(),
+                "cloud contract remained unavailable",
+                recovery_kind="provider_or_contract",
+            )
+        goal = runtime.active_goal()
+        self.store.update_goal_metadata(
+            goal.id,
+            provider_recovery={
+                **dict(goal.metadata.get("provider_recovery") or {}),
+                "state": "waiting",
+                "cloud_pool_exhausted": True,
+            },
+        )
+
+        eligibility = runtime.local_continuation_eligibility()
+        self.assertTrue(eligibility["eligible"], eligibility["reasons"])
+        result = runtime.continue_with_local_model(local_provider, local_descriptor)
+        self.assertTrue(result["quality_gates_unchanged"])
+        self.assertEqual(runtime.execution_class, "local")
+
     def test_local_plan_reconciles_task_criteria_when_semantic_projection_is_empty(self):
         request = (
             "Create a small hello.txt file containing Hello from the local workflow "
@@ -656,6 +788,87 @@ class SleepModeTests(RuntimeTestCase):
         )
         self.assertEqual(
             self.store.get_goal(goal.id).metadata.get("pending_tool_approval"), {}
+        )
+
+    def test_headless_preview_auto_policy_never_opens_an_approval_boundary(self):
+        approval = mock.Mock(side_effect=AssertionError("approval UI must not open"))
+        runtime = AgentRuntime(
+            ScriptedProvider([]),
+            self.store,
+            self.workspace,
+            config=self.config,
+            approval=approval,
+        )
+        goal = self.store.create_goal(
+            "Verify the local preview without opening a browser window",
+            session_id=runtime.session_id,
+        )
+
+        allowed = runtime._approval_allowed(
+            "preview_html",
+            {
+                "path": "index.html",
+                "open_browser": False,
+                "verify": True,
+                "settle_ms": 750,
+                "interactions": [],
+            },
+            "high",
+        )
+
+        self.assertTrue(allowed)
+        approval.assert_not_called()
+        self.assertNotIn(
+            "pending_tool_approval",
+            self.store.get_goal(goal.id).metadata,
+        )
+        self.assertNotIn(
+            "approval.requested",
+            [event.event_type for event in self.store.list_events(goal.id)],
+        )
+
+    def test_headless_preview_auto_policy_consumes_a_legacy_pending_boundary(self):
+        approval = mock.Mock(side_effect=AssertionError("approval UI must not reopen"))
+        runtime = AgentRuntime(
+            ScriptedProvider([]),
+            self.store,
+            self.workspace,
+            config=self.config,
+            approval=approval,
+        )
+        goal = self.store.create_goal(
+            "Resume a preview saved by an older build",
+            session_id=runtime.session_id,
+        )
+        arguments = {
+            "path": "index.html",
+            "open_browser": False,
+            "verify": True,
+            "settle_ms": 750,
+            "interactions": [],
+        }
+        self.store.update_goal_metadata(
+            goal.id,
+            waiting_on="approval",
+            resume_action="Retry",
+            pending_tool_approval={
+                "tool": "preview_html",
+                "arguments": arguments,
+                "risk": "high",
+                "action_fingerprint": "legacy-preview",
+                "policy_group": "preview",
+            },
+        )
+
+        self.assertTrue(runtime._approval_allowed("preview_html", arguments, "high"))
+
+        approval.assert_not_called()
+        reconciled = self.store.get_goal(goal.id)
+        self.assertEqual(reconciled.metadata["pending_tool_approval"], {})
+        self.assertEqual(reconciled.metadata["waiting_on"], "tool")
+        self.assertIn(
+            "approval.auto_reconciled",
+            [event.event_type for event in self.store.list_events(goal.id)],
         )
 
     def test_allow_session_is_reused_for_every_tool_group_in_the_session(self):
@@ -1090,6 +1303,46 @@ class SleepModeTests(RuntimeTestCase):
         self.assertEqual(snapshot.phase, "paused")
         self.assertEqual(snapshot.liveness, "paused")
         self.assertIn("heartbeat expired", snapshot.reason.casefold())
+
+    def test_live_ultra_future_overrides_expired_execution_lease(self):
+        runtime = AgentRuntime(
+            ScriptedProvider([]),
+            self.store,
+            self.workspace,
+            config=self.config,
+        )
+        goal = self.store.create_goal(
+            "Keep a long provider call visible as active",
+            session_id=runtime.session_id,
+        )
+        self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
+        self.store.transition_goal(goal.id, GoalStatus.RUNNING)
+        runtime._update_execution_lease(stage="working", state="active")
+        self.store.mutate_workflow_session(
+            runtime.session_id,
+            lambda current: {
+                **current,
+                "state": {
+                    **dict(current.get("state") or {}),
+                    "execution_lease": {
+                        **dict(
+                            dict(current.get("state") or {}).get(
+                                "execution_lease"
+                            )
+                            or {}
+                        ),
+                        "expires_at": 0.0,
+                    },
+                },
+            },
+        )
+        runtime.ultra_session = mock.Mock()
+        runtime.ultra_session.running = True
+
+        snapshot = runtime.workflow_runtime_snapshot()
+
+        self.assertEqual(snapshot.phase, "working")
+        self.assertEqual(snapshot.liveness, "client_active")
 
     def test_durable_sleep_auto_approves_safe_preview_after_ui_restart(self):
         runtime = AgentRuntime(
@@ -1580,6 +1833,12 @@ class PlanningAndCompletionTests(RuntimeTestCase):
             ),
         )
 
+        # A no-tool model turn is now an automatic recovery checkpoint rather
+        # than a fake Running state. The controller performs this resume after
+        # backoff; the bounded unit test advances that same checkpoint here.
+        if runtime.active_goal().status is GoalStatus.RECOVERING:
+            runtime.resume()
+
         second = runtime.run_slice(steps=1)
 
         self.assertFalse(second.completed)
@@ -1733,7 +1992,9 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertEqual(runtime.dashboard().waiting_question, "")
         proposed = self.store.create_plan(goal.id, "Repair plan", [task], **basis)
         revision_required = SimpleNamespace(
-            run=SimpleNamespace(phase="revision_required"),
+            # Real persisted Ultra results keep the engine phase at module_waves
+            # and expose the terminal revision boundary through run.status.
+            run=SimpleNamespace(phase="module_waves", status="revision_required"),
             results=(),
             global_result=None,
         )
@@ -1798,7 +2059,9 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertIs(result, revision_required)
         replan.assert_not_called()
         current = self.store.get_goal(goal.id)
-        self.assertEqual(current.status, GoalStatus.PAUSED)
+        self.assertEqual(current.status, GoalStatus.RECOVERING)
+        self.assertTrue(current.metadata["auto_retryable"])
+        self.assertEqual(current.metadata["resume_action"], "")
         self.assertEqual(
             current.metadata["verification_blocker"]["blocker_owner"],
             "test_harness",
@@ -1809,6 +2072,105 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         )
         self.assertFalse(
             current.metadata["verification_retry_state"]["exhausted"]
+        )
+
+    def test_ultra_provider_limit_schedules_recovery_instead_of_stranding_blocked_goal(self):
+        runtime, _provider = self.runtime([])
+        goal = self.store.create_goal(
+            "Continue the saved Ultra branch after provider capacity returns.",
+            session_id=runtime.session_id,
+        )
+        self.store.update_goal_metadata(
+            goal.id,
+            ultra_run_id="ultra-provider-limit",
+            auto_retryable=True,
+            waiting_question="",
+        )
+        self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
+        self.store.transition_goal(goal.id, GoalStatus.RUNNING)
+        self.store.transition_goal(goal.id, GoalStatus.BLOCKED)
+        failed = SimpleNamespace(
+            successful=False,
+            run=SimpleNamespace(id="ultra-provider-limit", phase="module_waves"),
+            node_results=(),
+            results=(),
+            global_result=None,
+        )
+        provider_failure = SimpleNamespace(
+            status=SimpleNamespace(value="failed"),
+            error="ProviderRequestError: Ollama request rejected HTTP 429: session usage limit reached",
+            updated_at="2026-08-25T13:28:22+00:00",
+        )
+
+        with mock.patch.object(runtime, "_ensure_ultra_session"), mock.patch.object(
+            runtime,
+            "wait_for_ultra",
+            return_value=failed,
+        ), mock.patch.object(
+            self.store,
+            "list_agent_runs",
+            return_value=(provider_failure,),
+        ):
+            result = runtime.converge_ultra()
+
+        self.assertIs(result, failed)
+        recovering = self.store.get_goal(goal.id)
+        self.assertEqual(recovering.status, GoalStatus.RECOVERING)
+        self.assertTrue(recovering.metadata["auto_retryable"])
+        self.assertEqual(recovering.metadata["waiting_on"], "provider")
+        self.assertIsNotNone(recovering.metadata["retry_not_before"])
+        self.assertEqual(
+            recovering.metadata["provider_recovery"]["state"],
+            "recovering",
+        )
+        self.assertTrue(recovering.metadata["provider_recovery"]["auto_resumable"])
+
+    def test_ultra_contract_failure_schedules_next_branch_strategy(self):
+        runtime, _provider = self.runtime([])
+        goal = self.store.create_goal(
+            "Repair an invalid typed result from the saved Ultra branch.",
+            session_id=runtime.session_id,
+        )
+        self.store.update_goal_metadata(
+            goal.id,
+            ultra_run_id="ultra-contract-failure",
+            auto_retryable=True,
+            waiting_question="",
+        )
+        self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
+        self.store.transition_goal(goal.id, GoalStatus.RUNNING)
+        self.store.transition_goal(goal.id, GoalStatus.BLOCKED)
+        failed = SimpleNamespace(
+            successful=False,
+            run=SimpleNamespace(id="ultra-contract-failure", phase="module_waves"),
+            node_results=(),
+            results=(),
+            global_result=None,
+        )
+        contract_failure = SimpleNamespace(
+            status=SimpleNamespace(value="failed"),
+            error="typed return validation: review.passed must be boolean",
+            updated_at="2026-08-25T13:28:16+00:00",
+        )
+
+        with mock.patch.object(runtime, "_ensure_ultra_session"), mock.patch.object(
+            runtime,
+            "wait_for_ultra",
+            return_value=failed,
+        ), mock.patch.object(
+            self.store,
+            "list_agent_runs",
+            return_value=(contract_failure,),
+        ):
+            runtime.converge_ultra()
+
+        recovering = self.store.get_goal(goal.id)
+        self.assertEqual(recovering.status, GoalStatus.RECOVERING)
+        self.assertTrue(recovering.metadata["auto_retryable"])
+        self.assertEqual(recovering.metadata["waiting_on"], "recovery")
+        self.assertEqual(
+            recovering.metadata["recovery_strategy"],
+            "repair_packet_from_exact_error",
         )
 
     def test_ultra_convergence_disables_an_identical_repeated_verification_retry(self):
@@ -1856,13 +2218,15 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         ):
             runtime.converge_ultra()
 
-        paused = self.store.get_goal(goal.id)
-        self.assertEqual(paused.status, GoalStatus.PAUSED)
-        self.assertEqual(paused.metadata["resume_action"], "inspect_verification")
-        self.assertTrue(paused.metadata["verification_retry_state"]["exhausted"])
-        self.assertIn("disabled", paused.metadata["waiting_question"].casefold())
-        with self.assertRaisesRegex(RuntimeStateError, "identical verification retry"):
-            runtime.resume()
+        recovering = self.store.get_goal(goal.id)
+        self.assertEqual(recovering.status, GoalStatus.RECOVERING)
+        self.assertEqual(recovering.metadata["resume_action"], "")
+        self.assertTrue(recovering.metadata["auto_retryable"])
+        self.assertTrue(recovering.metadata["verification_retry_state"]["exhausted"])
+        self.assertEqual(
+            recovering.metadata["recovery_strategy"],
+            "alternate_independent_verification",
+        )
 
     def test_ultra_convergence_honors_strategy_repetition_limit(self):
         runtime, _provider = self.runtime([])
@@ -1897,8 +2261,13 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertIs(result, revision_required)
         replan.assert_not_called()
         current = self.store.get_goal(goal.id)
-        self.assertEqual(current.status, GoalStatus.PAUSED)
-        self.assertIn("strategy", current.metadata["waiting_question"].casefold())
+        self.assertEqual(current.status, GoalStatus.RECOVERING)
+        self.assertEqual(current.metadata["waiting_question"], "")
+        self.assertTrue(current.metadata["auto_retryable"])
+        self.assertEqual(
+            current.metadata["recovery_strategy"],
+            "replan_from_failure_evidence",
+        )
 
     def test_resume_contracts_ultra_repair_from_accepted_foundation(self):
         runtime, _provider = self.runtime([])
@@ -2058,6 +2427,91 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertEqual(retry_state["attempts"], 1)
         self.assertFalse(retry_state["exhausted"])
 
+    def test_resume_selects_approved_ultra_graph_over_incomplete_repair_run(self):
+        runtime, _provider = self.runtime([])
+        goal = self.store.create_goal(
+            "Continue the approved recursive plan",
+            session_id=runtime.session_id,
+        )
+        plan = self.store.create_plan(
+            goal.id,
+            "Approved plan",
+            [{
+                "id": "T001",
+                "title": "Continue implementation",
+                "description": "Continue from the accepted checkpoint.",
+                "acceptance_criteria": ["The accepted task completes."],
+                "verification": ["Inspect the durable result."],
+                "depends_on": [],
+                "risk": "low",
+            }],
+            applicability_evidence=[{
+                "fact": "The workspace was inspected.",
+                "source": "inspection:I001",
+                "supports_tasks": ["T001"],
+            }],
+            execution_strategy="Resume the accepted graph.",
+            expected_changes=[{
+                "path": "index.html",
+                "intent": "Finish the approved artifact.",
+                "supports_tasks": ["T001"],
+            }],
+        )
+        self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
+        self.store.approve_plan(
+            goal.id,
+            plan.revision,
+            expected_fingerprint=plan.fingerprint,
+        )
+        self.store.update_goal_metadata(goal.id, ultra_run_id="ultra-incomplete")
+        current = SimpleNamespace(
+            id="ultra-incomplete",
+            master_approved=False,
+            plan_revision=None,
+            goal_spec=None,
+            architecture_spec=None,
+            updated_at=2,
+        )
+        approved = SimpleNamespace(
+            id="ultra-approved",
+            master_approved=True,
+            plan_revision=plan.revision,
+            goal_spec=object(),
+            architecture_spec=object(),
+            updated_at=1,
+        )
+
+        with mock.patch.object(
+            self.store,
+            "list_ultra_runs",
+            return_value=(approved, current),
+        ), mock.patch.object(self.store, "update_ultra_run") as close_incomplete:
+            selected = runtime._select_approved_ultra_resume_run(
+                self.store.get_goal(goal.id),
+                current,
+            )
+
+        self.assertIs(selected, approved)
+        self.assertEqual(
+            self.store.get_goal(goal.id).metadata["ultra_run_id"],
+            approved.id,
+        )
+        close_incomplete.assert_called_once()
+        self.assertEqual(close_incomplete.call_args.args[0], current.id)
+        self.assertEqual(close_incomplete.call_args.kwargs["status"].value, "blocked")
+
+        runtime._save_pending_semantic_turn({
+            "turn_id": "turn-stale-repair",
+            "status": "awaiting_provider",
+        })
+        runtime._complete_pending_semantic_after_ultra_resume()
+        state = self.store.get_workflow_session(runtime.session_id)["state"]
+        self.assertNotIn("pending_semantic_turn", state)
+        self.assertEqual(
+            state["last_semantic_turn"]["result_status"],
+            "resumed_saved_ultra_execution",
+        )
+
     def test_ultra_replan_contract_exhaustion_is_a_resumable_boundary(self):
         from agent.ultra import AgentProtocolError
 
@@ -2090,11 +2544,12 @@ class PlanningAndCompletionTests(RuntimeTestCase):
             result = runtime.replan_ultra("Reuse only approved paths.")
 
         self.assertIsInstance(result, SliceResult)
-        self.assertEqual(result.status, "paused")
-        paused = self.store.get_goal(goal.id)
-        self.assertEqual(paused.status, GoalStatus.PAUSED)
-        self.assertEqual(paused.metadata["resume_action"], "ultra_replan")
-        self.assertEqual(paused.metadata["boundary_kind"], "contract_incompatibility")
+        self.assertEqual(result.status, "recovering")
+        recovering = self.store.get_goal(goal.id)
+        self.assertEqual(recovering.status, GoalStatus.RECOVERING)
+        self.assertEqual(recovering.metadata["resume_action"], "")
+        self.assertTrue(recovering.metadata["auto_retryable"])
+        self.assertEqual(recovering.metadata["boundary_kind"], "contract_incompatibility")
 
         with mock.patch.object(
             runtime, "replan_ultra", return_value="retried-ultra-plan"
@@ -2104,6 +2559,54 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertEqual(resumed, "retried-ultra-plan")
         retry.assert_called_once()
         normal_plan.assert_not_called()
+
+    def test_guided_ultra_replan_can_replace_a_stale_recovering_checkpoint(self):
+        runtime, _provider = self.runtime([])
+        goal = self.store.create_goal(
+            "Repair the approved calculator.",
+            session_id=runtime.session_id,
+        )
+        self.store.update_goal_metadata(
+            goal.id,
+            ultra_run_id="ultra-source",
+            accepted_foundation_source_run_id="ultra-source",
+        )
+        self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
+        self.store.transition_goal(goal.id, GoalStatus.RUNNING)
+        self.store.transition_goal(goal.id, GoalStatus.RECOVERING)
+        fake_session = SimpleNamespace(
+            running=False,
+            restart_plan_from_accepted_foundation=mock.Mock(
+                return_value="expanded-repair-plan"
+            ),
+        )
+
+        with mock.patch.object(
+            runtime,
+            "active_ultra_run",
+            return_value=SimpleNamespace(
+                id="ultra-source",
+                goal_spec=object(),
+                architecture_spec=object(),
+            ),
+        ), mock.patch.object(
+            runtime,
+            "_make_ultra_session",
+            return_value=fake_session,
+        ), mock.patch.object(self.store, "update_ultra_run"):
+            result = runtime.replan_ultra(
+                "Use the user-named existing modules.",
+                allow_scope_expansion=True,
+            )
+
+        self.assertEqual(result, "expanded-repair-plan")
+        self.assertEqual(self.store.get_goal(goal.id).status, GoalStatus.REVISING)
+        fake_session.restart_plan_from_accepted_foundation.assert_called_once_with(
+            goal.id,
+            "ultra-source",
+            "Use the user-named existing modules.",
+            allow_scope_expansion=True,
+        )
 
     def test_resume_rebuilds_an_interrupted_discovering_plan(self):
         runtime, _provider = self.runtime([])
@@ -2745,12 +3248,12 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         result = runtime.run_slice(steps=1)
 
         self.assertFalse(result.completed)
-        self.assertEqual(self.store.get_goal(goal_id).status, GoalStatus.RUNNING)
+        self.assertEqual(self.store.get_goal(goal_id).status, GoalStatus.RECOVERING)
         self.assertFalse(any("independent final reviewer" in call.system for call in provider.calls))
         events = self.store.list_recent_events(goal_id, limit=100)
         self.assertFalse(any(event.event_type == "quality_convergence.decided" for event in events))
 
-    def test_repeated_identical_invalid_plan_stops_without_burning_repair_budget(self):
+    def test_repeated_identical_invalid_plan_recovers_without_burning_repair_budget(self):
         runtime, provider = self.runtime(
             [inspect_call(), *(invalid_plan_call(index) for index in range(1, 5))]
         )
@@ -2758,7 +3261,9 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         plan = runtime.start_goal("Build persistent behavior")
 
         self.assertIsNone(plan)
-        self.assertEqual(runtime.active_goal().status, GoalStatus.PAUSED)
+        self.assertEqual(runtime.active_goal().status, GoalStatus.RECOVERING)
+        self.assertTrue(runtime.active_goal().metadata["auto_retryable"])
+        self.assertEqual(runtime.active_goal().metadata["waiting_question"], "")
         checkpoints = [
             event
             for event in self.store.list_recent_events(runtime.active_goal().id, limit=100)
@@ -2786,14 +3291,19 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertEqual(checkpoints[-1].payload["format_attempts"], 3)
         self.assertEqual(provider.remaining, 1)
 
-    def test_repeated_identical_applicability_failure_stops_without_budget_burn(self):
+    def test_repeated_identical_applicability_failure_recovers_without_budget_burn(self):
         runtime, provider = self.runtime(
             [inspect_call(), *(invalid_evidence_plan_call(index) for index in range(1, 5))]
         )
 
         self.assertIsNone(runtime.start_goal("Build from inspected workspace evidence"))
 
-        self.assertEqual(runtime.active_goal().status, GoalStatus.PAUSED)
+        self.assertIn(
+            runtime.active_goal().status,
+            {GoalStatus.DISCOVERING, GoalStatus.RECOVERING},
+        )
+        self.assertTrue(runtime.active_goal().metadata["auto_retryable"])
+        self.assertEqual(runtime.active_goal().metadata["waiting_question"], "")
         checkpoints = [
             event
             for event in self.store.list_recent_events(runtime.active_goal().id, limit=100)
@@ -2903,7 +3413,7 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertEqual(self.store.list_tasks(runtime.active_goal().id, 1)[0].status, TaskStatus.IN_PROGRESS)
         provider.assert_exhausted()
 
-    def test_bounded_planner_failure_pauses_with_a_resumable_goal(self):
+    def test_bounded_planner_failure_enters_automatic_recovery(self):
         provider = ScriptedProvider(
             ["I should inspect more.", "Here is a prose-only plan.", inspect_call(), plan_call(), plan_pass()]
         )
@@ -2919,10 +3429,11 @@ class PlanningAndCompletionTests(RuntimeTestCase):
 
         goal = runtime.active_goal()
         self.assertIsNone(plan)
-        self.assertEqual(goal.status, GoalStatus.PAUSED)
+        self.assertEqual(goal.status, GoalStatus.RECOVERING)
         self.assertEqual(goal.metadata["resume_status"], GoalStatus.DISCOVERING.value)
-        self.assertIn("critic-approved structured plan", goal.metadata["waiting_question"])
-        retried = runtime.reject_plan("Use one concise, directly verifiable task.")
+        self.assertEqual(goal.metadata["waiting_question"], "")
+        self.assertTrue(goal.metadata["auto_retryable"])
+        retried = runtime.resume()
         self.assertIsNotNone(retried)
         self.assertEqual(runtime.active_goal().status, GoalStatus.AWAITING_PLAN_APPROVAL)
         provider.assert_exhausted()
@@ -2937,23 +3448,34 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         )
 
         self.assertIsNone(plan)
-        self.assertEqual(runtime.active_goal().status, GoalStatus.PAUSED)
+        self.assertIn(
+            runtime.active_goal().status,
+            {GoalStatus.DISCOVERING, GoalStatus.RECOVERING},
+        )
+        self.assertTrue(runtime.active_goal().metadata["auto_retryable"])
+        self.assertEqual(runtime.active_goal().metadata["waiting_question"], "")
         events = self.store.list_recent_events(runtime.active_goal().id, limit=100)
-        self.assertTrue(any(event.event_type == "planning.checkpoint" for event in events))
+        self.assertTrue(
+            any(
+                event.event_type in {"planning.checkpoint", "goal.retry_scheduled"}
+                for event in events
+            )
+        )
         self.assertIsNone(runtime.active_goal().active_plan_revision)
         provider.assert_exhausted()
 
-    def test_planning_provider_exhaustion_pauses_instead_of_stranding_phase(self):
+    def test_planning_provider_exhaustion_stays_at_auto_recovery_checkpoint(self):
         runtime, provider = self.runtime([])
 
         plan = runtime.start_goal("Build a system despite a temporary provider outage")
 
         goal = runtime.active_goal()
         self.assertIsNone(plan)
-        self.assertEqual(goal.status, GoalStatus.PAUSED)
+        self.assertEqual(goal.status, GoalStatus.RECOVERING)
         self.assertEqual(goal.metadata["resume_status"], GoalStatus.DISCOVERING.value)
-        self.assertIn("provider retries were exhausted", goal.metadata["waiting_question"])
+        self.assertEqual(goal.metadata["waiting_question"], "")
         self.assertTrue(goal.metadata["auto_retryable"])
+        self.assertEqual(goal.metadata["provider_recovery"]["state"], "recovering")
         provider.assert_exhausted()
 
     def test_provider_failure_schedules_durable_retry_then_recovers(self):
@@ -2989,11 +3511,12 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         runtime.approve_plan(plan.revision)
 
         first = runtime.run_slice(steps=1)
-        self.assertEqual(first.status, GoalStatus.RUNNING.value)
+        self.assertEqual(first.status, GoalStatus.RECOVERING.value)
         self.assertFalse(first.needs_user)
         self.assertEqual(runtime.active_goal().metadata["goal_attempt"], 1)
 
         runtime.wait_for_scheduled_retry()
+        runtime.resume()
         second = runtime.run_slice(steps=1)
         self.assertEqual(second.status, GoalStatus.RUNNING.value)
         self.assertEqual(
@@ -3003,7 +3526,7 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         self.assertEqual(runtime.active_goal().metadata["consecutive_retries"], 0)
         provider.assert_exhausted()
 
-    def test_repeated_provider_failures_pause_with_actionable_recovery(self):
+    def test_repeated_provider_failures_remain_automatically_recoverable(self):
         def fail(_request):
             raise RuntimeError("bad model or credentials")
 
@@ -3024,21 +3547,69 @@ class PlanningAndCompletionTests(RuntimeTestCase):
             sleeper=lambda _seconds: None,
             approval=lambda _name, _args, _risk: True,
         )
-        plan = runtime.start_goal("Pause when provider repair is required")
+        plan = runtime.start_goal("Recover when provider repair is required")
         runtime.approve_plan(plan.revision)
 
         first = runtime.run_slice(steps=1)
-        self.assertEqual(first.status, GoalStatus.RUNNING.value)
+        self.assertEqual(first.status, GoalStatus.RECOVERING.value)
         runtime.wait_for_scheduled_retry()
+        runtime.resume()
         second = runtime.run_slice(steps=1)
 
-        self.assertEqual(second.status, GoalStatus.PAUSED.value)
-        self.assertTrue(second.needs_user)
+        self.assertEqual(second.status, GoalStatus.RECOVERING.value)
+        self.assertFalse(second.needs_user)
+        self.assertEqual(second.phase, "recovering")
         goal = runtime.active_goal()
-        self.assertFalse(goal.metadata["auto_retryable"])
-        self.assertEqual(goal.metadata["retry_after_ms"], 0)
-        self.assertIn("Check the selected model", goal.metadata["waiting_question"])
+        self.assertTrue(goal.metadata["auto_retryable"])
+        self.assertEqual(goal.metadata["retry_after_ms"], 10_000)
+        self.assertEqual(goal.metadata["waiting_question"], "")
+        self.assertEqual(
+            goal.metadata["provider_recovery"]["recovery_disposition"],
+            "model_failover",
+        )
         provider.assert_exhausted()
+
+    def test_provider_credential_rejection_remains_a_user_boundary(self):
+        runtime, provider = self.runtime([inspect_call(), plan_call(), plan_pass()])
+        plan = runtime.start_goal("Use the configured provider credential")
+        runtime.approve_plan(plan.revision)
+
+        goal, retrying = runtime._schedule_provider_retry(
+            runtime.active_goal(),
+            "invalid api key",
+            requires_user=True,
+        )
+
+        self.assertFalse(retrying)
+        self.assertEqual(goal.status, GoalStatus.PAUSED)
+        self.assertFalse(goal.metadata["auto_retryable"])
+        self.assertEqual(goal.metadata["waiting_on"], "credential")
+        self.assertEqual(goal.metadata["boundary_kind"], "permission_required")
+        provider.assert_exhausted()
+
+    def test_only_http_401_and_403_provider_failures_require_user_authority(self):
+        for status in (401, 403):
+            error = ProviderRequestError(
+                ProviderDiagnostic(
+                    reachable=True,
+                    kind=ProviderFailureKind.HTTP_4XX,
+                    operation="chat",
+                    status_code=status,
+                    provider_message="request rejected",
+                )
+            )
+            self.assertTrue(AgentRuntime._provider_failure_requires_user(error))
+
+        transient = ProviderRequestError(
+            ProviderDiagnostic(
+                reachable=True,
+                kind=ProviderFailureKind.HTTP_5XX,
+                operation="chat",
+                status_code=503,
+                provider_message="temporarily unavailable",
+            )
+        )
+        self.assertFalse(AgentRuntime._provider_failure_requires_user(transient))
 
     def test_auto_mode_retries_transient_planning_failures_until_plan_boundary(self):
         def fail(_request):
@@ -3060,7 +3631,7 @@ class PlanningAndCompletionTests(RuntimeTestCase):
             sleeper=lambda _seconds: None,
         )
         self.assertIsNone(runtime.start_goal("Keep planning through transient outages"))
-        self.assertEqual(runtime.active_goal().status, GoalStatus.PAUSED)
+        self.assertEqual(runtime.active_goal().status, GoalStatus.RECOVERING)
         output = io.StringIO()
 
         _run_auto(runtime, ConsoleUI(stream=output, color=False))
@@ -3106,10 +3677,11 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         runtime.approve_plan(plan.revision)
         self.assertEqual(runtime.run_slice(steps=1).status, GoalStatus.RUNNING.value)
         second = runtime.run_slice(steps=1)
-        self.assertEqual(second.status, GoalStatus.RUNNING.value)
+        self.assertEqual(second.status, GoalStatus.RECOVERING.value)
         self.assertFalse(second.needs_user)
+        runtime.resume()
         third = runtime.run_slice(steps=1)
-        self.assertEqual(third.status, GoalStatus.RUNNING.value)
+        self.assertEqual(third.status, GoalStatus.RECOVERING.value)
         goal = runtime.active_goal()
         self.assertEqual(goal.metadata["goal_attempt"], 2)
         self.assertTrue(goal.metadata["auto_retryable"])
@@ -3117,7 +3689,7 @@ class PlanningAndCompletionTests(RuntimeTestCase):
             str(message.get("content", ""))
             for message in provider.calls[-1].conversation
         )
-        self.assertIn("SELF-RETRY ATTEMPT 1", second_attempt_context)
+        self.assertIn("RECOVERY ATTEMPT 1", second_attempt_context)
         provider.assert_exhausted()
 
     def test_completion_requires_task_evidence_and_independent_review(self):
@@ -3246,7 +3818,7 @@ class PlanningAndCompletionTests(RuntimeTestCase):
         final_tools = {
             item["function"]["name"] for item in reviewer_calls[1].tools
         }
-        self.assertEqual(final_tools, {"submit_review"})
+        self.assertEqual(final_tools, {"begin_step", "assess_step", "submit_review"})
         final_context = "\n".join(
             str(message.get("content", ""))
             for message in reviewer_calls[1].conversation
@@ -4258,6 +4830,147 @@ class DelegationAndReviewTests(RuntimeTestCase):
 
 
 class RecoveryRuntimeTests(RuntimeTestCase):
+    def test_close_finishes_when_provider_cancellation_receives_ctrl_c(self):
+        provider = ScriptedProvider([])
+        provider.cancel_active_request = mock.Mock(side_effect=KeyboardInterrupt)
+        runtime = AgentRuntime(
+            provider,
+            self.store,
+            self.workspace,
+            config=self.config,
+        )
+
+        runtime.close()
+
+        provider.cancel_active_request.assert_called_once_with()
+        self.assertTrue(runtime._closed)
+
+    def test_duplicate_exhausted_recovery_parks_without_another_retry_loop(self):
+        goal = self.store.create_goal(
+            "Stop identical recovery from spinning forever",
+            session_id="workspace-session",
+        )
+        self.store.transition_goal(goal.id, GoalStatus.DISCOVERING)
+        runtime = AgentRuntime(
+            ScriptedProvider([], model="model-a"),
+            self.store,
+            self.workspace,
+            config=self.config,
+            session_id="workspace-session",
+        )
+        try:
+            for _attempt in range(5):
+                runtime._schedule_goal_retry(
+                    self.store.get_goal(goal.id),
+                    "the interrupted ULTRA run has no pending master plan",
+                    recovery_kind="provider_or_contract",
+                )
+
+            parked = self.store.get_goal(goal.id)
+            self.assertEqual(parked.status, GoalStatus.RECOVERING)
+            self.assertFalse(parked.metadata["auto_retryable"])
+            self.assertTrue(parked.metadata["recovery_duplicate_suppressed"])
+            self.assertEqual(
+                parked.metadata["recovery_strategy"],
+                "await_cloud_or_harness_state_change",
+            )
+            retry_events_before = len(
+                [
+                    event
+                    for event in self.store.list_events()
+                    if event.event_type == "goal.retry_scheduled"
+                ]
+            )
+            boundary = runtime.continue_until_boundary()
+            retry_events_after = len(
+                [
+                    event
+                    for event in self.store.list_events()
+                    if event.event_type == "goal.retry_scheduled"
+                ]
+            )
+            self.assertEqual(boundary.status, GoalStatus.RECOVERING.value)
+            self.assertEqual(retry_events_after, retry_events_before)
+            self.assertEqual(retry_events_after, 5)
+        finally:
+            runtime.close()
+
+    def test_closing_the_owning_runtime_checkpoints_its_active_goal_for_recovery(self):
+        runtime = AgentRuntime(
+            ScriptedProvider([]),
+            self.store,
+            self.workspace,
+            config=self.config,
+        )
+        goal = self.store.create_goal(
+            "Stop when the owning application closes",
+            session_id=runtime.session_id,
+        )
+        self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
+        plan = self.store.create_plan(
+            goal.id,
+            "Run only while this application owns the workspace.",
+            [{
+                "id": "T001", "title": "Owned work", "description": "Do owned work",
+                "acceptance_criteria": ["The owner stays alive"],
+                "verification": ["Inspect the owner checkpoint"],
+                "depends_on": [], "risk": "medium",
+            }],
+            **stored_plan_basis("T001"),
+        )
+        self.store.approve_plan(goal.id, plan.revision)
+        self.assertTrue(runtime._claim_execution_lease(self.store.get_goal(goal.id)))
+
+        runtime.close()
+
+        stopped = self.store.get_goal(goal.id)
+        session = self.store.get_workflow_session(runtime.session_id)
+        lease = dict(session["state"].get("execution_lease") or {})
+        self.assertEqual(stopped.status, GoalStatus.RECOVERING)
+        self.assertTrue(stopped.metadata["auto_retryable"])
+        self.assertEqual(lease["lease_state"], "released")
+        self.assertEqual(lease["stage"], "runtime-closed")
+
+    def test_stable_cross_model_harness_defect_becomes_a_real_boundary(self):
+        goal = self.store.create_goal("Audit a persistent harness defect")
+        self.store.transition_goal(goal.id, GoalStatus.DISCOVERING)
+        runtime = AgentRuntime(
+            ScriptedProvider([], model="model-a"),
+            self.store,
+            self.workspace,
+            config=self.config,
+        )
+        checkpoint = {
+            "stage": "master_plan",
+            "source_run_id": "run-defect-audit",
+            "auto_resumable": True,
+        }
+
+        _goal, boundary = runtime.record_harness_defect_candidate(
+            "stable contract decoder failure",
+            checkpoint,
+        )
+        self.assertFalse(boundary)
+        _goal, boundary = runtime.record_harness_defect_candidate(
+            "stable contract decoder failure",
+            checkpoint,
+        )
+        self.assertFalse(boundary)
+        runtime.provider = ScriptedProvider([], model="model-b")
+        goal, boundary = runtime.record_harness_defect_candidate(
+            "stable contract decoder failure",
+            checkpoint,
+        )
+
+        self.assertFalse(boundary)
+        self.assertEqual(goal.status, GoalStatus.RECOVERING)
+        self.assertEqual(goal.metadata["boundary_kind"], "harness_defect")
+        self.assertTrue(goal.metadata["auto_retryable"])
+        audit = goal.metadata["harness_defect_audit"]
+        self.assertEqual(audit["occurrences"], 3)
+        self.assertEqual(audit["checkpoint_restore_attempts"], 2)
+        self.assertEqual(audit["models_tried"], ["model-a", "model-b"])
+
     def test_execution_depth_can_increase_before_plan_approval(self):
         goal = self.store.create_goal("Saved planning objective")
         self.store.transition_goal(goal.id, GoalStatus.DISCOVERING)
@@ -4294,18 +5007,53 @@ class RecoveryRuntimeTests(RuntimeTestCase):
         self.assertIsNone(runtime.ultra_session)
         provider.assert_exhausted()
 
-    def test_interrupted_planning_resumes_planner_not_invalid_running_state(self):
+    def test_failed_master_plan_retry_restores_only_the_saved_stage(self):
+        goal = self.store.create_goal("Saved canonical objective")
+        self.store.transition_goal(goal.id, GoalStatus.DISCOVERING)
+        self.store.transition_goal(goal.id, GoalStatus.PAUSED)
+        runtime = AgentRuntime(
+            ScriptedProvider([]), self.store, self.workspace, config=self.config
+        )
+        runtime.model_descriptor = object()
+        runtime.permission_adapter = object()
+        run = SimpleNamespace(
+            id="ultra-master-plan-checkpoint",
+            config={
+                "engine_metadata": {
+                    "accepted_goal_spec": {"objective": goal.objective},
+                    "accepted_architecture": {"summary": "accepted"},
+                    "foundation_checkpoint": {"stage": "master_plan"},
+                }
+            },
+        )
+        session = SimpleNamespace(
+            running=False,
+            restore=mock.Mock(return_value="targeted-plan"),
+        )
+
+        with mock.patch.object(runtime, "active_ultra_run", return_value=run), mock.patch.object(
+            runtime, "_make_ultra_session", return_value=session
+        ):
+            result = runtime.retry_ultra_foundation()
+
+        self.assertEqual(result, "targeted-plan")
+        session.restore.assert_called_once_with(run.id)
+        self.assertEqual(self.store.get_goal(goal.id).status, GoalStatus.DISCOVERING)
+
+    def test_interrupted_planning_is_an_auto_resumable_checkpoint(self):
         goal = self.store.create_goal("Resume an interrupted plan")
         self.store.transition_goal(goal.id, GoalStatus.DISCOVERING)
         provider = ScriptedProvider([inspect_call(), plan_call(), plan_pass()])
         runtime = AgentRuntime(provider, self.store, self.workspace, config=self.config, sleeper=lambda _s: None)
-        self.assertEqual(runtime.active_goal().status, GoalStatus.PAUSED)
+        self.assertEqual(runtime.active_goal().status, GoalStatus.RECOVERING)
+        self.assertTrue(runtime.active_goal().metadata["auto_retryable"])
+        self.assertEqual(runtime.active_goal().metadata["waiting_question"], "")
         self.assertEqual(runtime.active_goal().metadata["resume_status"], GoalStatus.DISCOVERING.value)
         runtime.resume()
         self.assertEqual(runtime.active_goal().status, GoalStatus.AWAITING_PLAN_APPROVAL)
         provider.assert_exhausted()
 
-    def test_interrupted_review_resumes_as_running_for_a_fresh_finish_request(self):
+    def test_interrupted_review_is_an_auto_resumable_checkpoint(self):
         goal = self.store.create_goal("Resume an interrupted review")
         self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
         plan = self.store.create_plan(goal.id, "review", [
@@ -4319,7 +5067,9 @@ class RecoveryRuntimeTests(RuntimeTestCase):
         self.store.transition_goal(goal.id, GoalStatus.VERIFYING)
         self.store.transition_goal(goal.id, GoalStatus.REVIEWING)
         runtime = AgentRuntime(ScriptedProvider([]), self.store, self.workspace, config=self.config)
-        self.assertEqual(runtime.active_goal().status, GoalStatus.PAUSED)
+        self.assertEqual(runtime.active_goal().status, GoalStatus.RECOVERING)
+        self.assertTrue(runtime.active_goal().metadata["auto_retryable"])
+        self.assertEqual(runtime.active_goal().metadata["waiting_question"], "")
         runtime.resume()
         self.assertEqual(runtime.active_goal().status, GoalStatus.RUNNING)
 
@@ -4438,7 +5188,8 @@ class RecoveryRuntimeTests(RuntimeTestCase):
         self.assertFalse(result.completed)
         goal = self.store.get_goal(goal_id)
         revised = self.store.get_latest_plan(goal_id)
-        self.assertEqual(goal.status, GoalStatus.RUNNING)
+        self.assertEqual(goal.status, GoalStatus.RECOVERING)
+        self.assertTrue(goal.metadata["auto_retryable"])
         self.assertEqual(revised.revision, 2)
         self.assertEqual(revised.status, PlanStatus.ACCEPTED)
         self.assertIn("Prove restart recovery", [task.title for task in revised.tasks])

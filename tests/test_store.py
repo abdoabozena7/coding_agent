@@ -70,6 +70,19 @@ class StateStoreTests(unittest.TestCase):
         self.store.transition_goal(goal.id, GoalStatus.AWAITING_PLAN_APPROVAL)
         return goal
 
+    def test_keyboard_interrupt_rolls_back_an_explicit_transaction(self):
+        with self.assertRaises(KeyboardInterrupt):
+            with self.store.transaction() as connection:
+                connection.execute("CREATE TABLE interrupt_probe(value TEXT)")
+                raise KeyboardInterrupt
+
+        with self.store.transaction() as connection:
+            connection.execute("CREATE TABLE interrupt_probe(value TEXT)")
+            connection.execute("INSERT INTO interrupt_probe(value) VALUES ('ok')")
+            value = connection.execute("SELECT value FROM interrupt_probe").fetchone()[0]
+
+        self.assertEqual(value, "ok")
+
     def test_plan_approval_is_bound_to_latest_revision_and_fingerprint(self):
         goal = self._pending_goal()
         first = self.store.create_plan(goal.id, "first", [task("T001")], **plan_basis("T001"))
@@ -286,7 +299,7 @@ class StateStoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_plan(goal.id, plan.revision).fingerprint, plan.fingerprint)
         migrated = sqlite3.connect(path)
         try:
-            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 17)
+            self.assertEqual(migrated.execute("PRAGMA user_version").fetchone()[0], 18)
             self.assertIsNotNone(
                 migrated.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='ultra_runs'"

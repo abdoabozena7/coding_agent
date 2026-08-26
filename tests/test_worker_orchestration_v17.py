@@ -230,7 +230,7 @@ def test_schema_v17_records_observations_and_rejects_duplicate_approaches() -> N
             assert store.list_worker_contributions(goal_id=goal.id)[0]["outcome"] == "neutral"
             connection = sqlite3.connect(store.path)
             try:
-                assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 17
+                assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 18
                 tables = {
                     row[0]
                     for row in connection.execute(

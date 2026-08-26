@@ -30,9 +30,9 @@ from agent.web_views.service import CoreWebAdapter
 
 
 PUBLIC_COMMANDS = {
+    "/chat",
     "/ultra-plan",
     "/live",
-    "/output",
     "/todo",
     "/show-diff",
     "/advanced-tracing",
@@ -50,12 +50,13 @@ PUBLIC_COMMANDS = {
 class PublicCommandSurfaceTests(unittest.TestCase):
     def test_parser_and_palette_have_exactly_fourteen_commands(self):
         self.assertEqual({item.name for item in COMMAND_SPECS}, PUBLIC_COMMANDS)
-        for command in PUBLIC_COMMANDS - {"/undo"}:
+        self.assertIs(parse_command("/chat").kind, InternalActionKind.CHAT)
+        for command in PUBLIC_COMMANDS - {"/chat", "/undo"}:
             self.assertIsInstance(parse_command(command).kind, CommandKind)
         self.assertEqual(parse_command("/undo 2").args, {"steps": 2})
 
     def test_removed_slash_commands_are_not_compatibility_aliases(self):
-        for removed in ("/model", "/trace", "/agents", "/diff", "/sleep on", ":status"):
+        for removed in ("/output", "/model", "/trace", "/agents", "/diff", "/sleep on", ":status"):
             if removed.startswith(":"):
                 self.assertEqual(parse_command(removed).kind, CommandKind.TEXT)
             else:

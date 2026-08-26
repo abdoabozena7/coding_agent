@@ -455,7 +455,14 @@ def _run_interaction_scenarios(
     return results
 
 
-def _verify(url: str, screenshot_path: Path, settle_ms: int, interactions: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+def _verify(
+    url: str,
+    screenshot_path: Path,
+    settle_ms: int,
+    interactions: Sequence[Mapping[str, Any]] = (),
+    *,
+    _retry_transient_harness: bool = True,
+) -> dict[str, Any]:
     capability = browser_capability()
     result: dict[str, Any] = {
         "status": "unavailable",
@@ -527,7 +534,38 @@ def _verify(url: str, screenshot_path: Path, settle_ms: int, interactions: Seque
             context.close()
             browser.close()
     except Exception as exc:
-        result.update({"status": "failed", "reason": f"{type(exc).__name__}: {exc}"})
+        diagnostic = f"{type(exc).__name__}: {exc}"
+        transient_harness_markers = (
+            "playwrightcontextmanager",
+            "has no attribute '_playwright'",
+            "browser has been closed",
+            "connection closed while reading from the driver",
+        )
+        if _retry_transient_harness and any(
+            marker in diagnostic.casefold() for marker in transient_harness_markers
+        ):
+            # The Playwright driver can very occasionally exit during context
+            # startup under a busy recursive run. Retry the isolated browser
+            # harness once; do not send the candidate back through another
+            # coder/reviewer wave for an infrastructure blip.
+            time.sleep(0.1)
+            return _verify(
+                url,
+                screenshot_path,
+                settle_ms,
+                interactions,
+                _retry_transient_harness=False,
+            )
+        # A browser/Playwright launch or capture failure is a harness
+        # environment failure, not evidence that the candidate HTML is bad.
+        # Leaving ``failure_kind`` empty made ULTRA classify the failure as an
+        # application defect, rewrite the file, and request the same preview
+        # again indefinitely.
+        result.update({
+            "status": "failed",
+            "failure_kind": "environment",
+            "reason": diagnostic,
+        })
     return result
 
 
@@ -585,6 +623,7 @@ def create(path: str, open_browser: bool = True, verify: bool = True, settle_ms:
             "browser_error": open_error,
             "verification": preview.verification.get("status"),
             "failure_kind": preview.verification.get("failure_kind", ""),
+            "reason": preview.verification.get("reason"),
             "interaction_targets": preview.verification.get("interaction_targets", []),
             "console_errors": preview.verification.get("console_errors", []),
             "page_errors": preview.verification.get("page_errors", []),

@@ -11,10 +11,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from agent.cli import (
+    _run_auto,
     _interactive_setup,
     _execute_access,
     _latest_recoverable_session_id,
     _recovery_boundary_inspection,
+    _semantic_recovery_failure_kinds,
     build_parser,
     choose_access_level,
     choose_interaction_mode,
@@ -35,6 +37,7 @@ from agent.commands import (
 )
 from agent.config import InteractionMode, RuntimeConfig, SessionPreferences
 from agent.models import GoalStatus
+from agent.runtime import SliceResult
 from agent.store import StateStore
 from agent.testing import ScriptedProvider
 from agent.tui import WorkspaceInput
@@ -121,6 +124,33 @@ class CLITests(unittest.TestCase):
         self.assertIn("accepted files were preserved", summary)
         self.assertIn('"blocker_owner": "test_harness"', details)
         self.assertIn('"resume_action": "retry_verification"', details)
+
+    def test_semantic_contract_rejection_is_not_a_provider_failure(self):
+        contract_failure, provider_failure = _semantic_recovery_failure_kinds(
+            {
+                "status": "awaiting_provider",
+                "failure_kind": "provider",
+                "last_validation_error": {
+                    "category": "schema",
+                    "message": "ArchitectureSpecV1 requires summary and components",
+                },
+            }
+        )
+
+        self.assertTrue(contract_failure)
+        self.assertFalse(provider_failure)
+
+    def test_semantic_transport_boundary_remains_a_provider_failure(self):
+        contract_failure, provider_failure = _semantic_recovery_failure_kinds(
+            {
+                "status": "awaiting_provider",
+                "failure_kind": "transport",
+                "last_error": "connection closed before a response",
+            }
+        )
+
+        self.assertFalse(contract_failure)
+        self.assertTrue(provider_failure)
 
     def test_explicit_resume_prefers_goal_owning_session_over_newer_empty_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1099,7 +1129,7 @@ class CLITests(unittest.TestCase):
         self.assertNotIn("local", captured["recovery_options"])
         self.assertIn("model", captured["recovery_options"])
 
-    def test_full_auto_retries_saved_local_semantic_boundary_without_attention(self):
+    def test_execution_retries_saved_local_semantic_boundary_without_attention(self):
         import time
 
         from agent.cli import _persistent_interactive_loop
@@ -1177,7 +1207,7 @@ class CLITests(unittest.TestCase):
         runtime.execution_class = "local"
         runtime.session_id = "local-autopilot-session"
         runtime.interaction_mode = SimpleNamespace(value="working")
-        runtime.sleep_mode_policy.return_value = "full"
+        runtime.sleep_mode_policy.return_value = "off"
         runtime.active_goal.return_value = None
         runtime.dashboard.return_value = SimpleNamespace(
             status="paused", tasks=(), objective="Build the saved project", goal_id="", plan_revision=0
@@ -1237,7 +1267,7 @@ class CLITests(unittest.TestCase):
         self.assertGreaterEqual(len(resume_commands), 1)
         self.assertFalse(runtime.store.request_attention.called)
 
-    def test_full_auto_switches_cloud_failure_to_local_and_resumes(self):
+    def test_execution_cloud_failure_never_switches_automatically_to_local(self):
         import time
 
         from agent.cli import _persistent_interactive_loop
@@ -1275,11 +1305,8 @@ class CLITests(unittest.TestCase):
                 self.on_exit = on_exit
 
             def run(self):
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + 0.5
                 while time.monotonic() < deadline:
-                    if runtime.continue_with_local_model.called and runtime.resume.called:
-                        self.on_exit()
-                        return
                     request = self.store.active_attention()
                     if request is not None:
                         self.store.resolve_selected_attention()
@@ -1304,7 +1331,7 @@ class CLITests(unittest.TestCase):
         runtime.execution_class = "cloud"
         runtime.session_id = "cloud-autopilot-session"
         runtime.interaction_mode = SimpleNamespace(value="working")
-        runtime.sleep_mode_policy.return_value = "full"
+        runtime.sleep_mode_policy.return_value = "off"
         runtime.dashboard.return_value = SimpleNamespace(
             status="paused", tasks=(), objective="Build the approved project", goal_id="goal-cloud", plan_revision=1
         )
@@ -1366,22 +1393,24 @@ class CLITests(unittest.TestCase):
             telemetry.return_value.stop.return_value = None
             _persistent_interactive_loop(runtime, console, SessionPreferences())
 
-        runtime.continue_with_local_model.assert_called_once_with(
-            local_descriptor.create_provider.return_value,
-            local_descriptor,
-        )
-        runtime.resume.assert_called_once_with()
+        runtime.continue_with_local_model.assert_not_called()
+        runtime.resume.assert_not_called()
+        local_descriptor.create_provider.assert_not_called()
+        weaker_descriptor.create_provider.assert_not_called()
         fallback_updates = [
             call.kwargs
             for call in runtime.store.update_goal_metadata.call_args_list
             if "provider_recovery" in call.kwargs
         ]
-        self.assertTrue(
-            any(item["provider_recovery"]["automatic_fallback"] for item in fallback_updates)
+        self.assertFalse(
+            any(
+                item["provider_recovery"].get("automatic_fallback")
+                for item in fallback_updates
+            )
         )
         self.assertFalse(runtime.store.request_attention.called)
 
-    def test_full_auto_switches_cloud_planning_failure_to_local(self):
+    def test_full_auto_cloud_planning_failure_does_not_switch_to_local(self):
         import time
 
         from agent.cli import _persistent_interactive_loop
@@ -1393,11 +1422,8 @@ class CLITests(unittest.TestCase):
                 self.on_exit = on_exit
 
             def run(self):
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + 0.5
                 while time.monotonic() < deadline:
-                    if runtime.resume.called:
-                        self.on_exit()
-                        return
                     time.sleep(0.01)
                 self.on_exit()
 
@@ -1485,11 +1511,9 @@ class CLITests(unittest.TestCase):
             telemetry.return_value.stop.return_value = None
             _persistent_interactive_loop(runtime, console, SessionPreferences())
 
-        runtime.replace_provider.assert_called_once_with(
-            local_descriptor.create_provider.return_value,
-            local_descriptor,
-        )
-        runtime.resume.assert_called_once_with()
+        runtime.replace_provider.assert_not_called()
+        local_descriptor.create_provider.assert_not_called()
+        runtime.resume.assert_not_called()
         recovery_updates = [
             call.kwargs.get("provider_recovery", {})
             for call in runtime.store.update_goal_metadata.call_args_list
@@ -1736,9 +1760,9 @@ class CLITests(unittest.TestCase):
         self.assertEqual(parse_command("/").kind, CommandKind.MENU)
         self.assertEqual(parse_command("/   ").kind, CommandKind.MENU)
         expected = {
+            "/chat": InternalActionKind.CHAT,
             "/ultra-plan": CommandKind.PLAN,
             "/live": CommandKind.LIVE,
-            "/output": CommandKind.OUTPUT,
             "/todo": CommandKind.TODO,
             "/show-diff": CommandKind.SHOW_DIFF,
             "/advanced-tracing": CommandKind.ADVANCED_TRACING,
@@ -1760,7 +1784,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(parse_command("/access normal").args, {"level": "normal"})
         for removed in (
             "/thinking", "/doctor", "/skills", "/processes", "/diff",
-            "/model gemma4:e4b", "/mode ultra", "/approve 1", "/continue",
+            "/model gemma4:e4b", "/mode ultra", "/approve 1", "/continue", "/output",
         ):
             with self.subTest(command=removed):
                 with self.assertRaisesRegex(UnknownCommandParseError, "/help"):
@@ -1931,6 +1955,22 @@ class CLITests(unittest.TestCase):
         self.assertIn("open http://127.0.0.1:54321", output.getvalue())
         self.assertIn("owner-token", output.getvalue())
         self.assertNotIn("fatal: Mode is locked", output.getvalue())
+
+    def test_workspace_owner_blocks_a_different_session_in_the_same_checkout(self):
+        from agent.session_owner import SessionOwnerLease
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = SessionOwnerLease.acquire(directory, "session-one")
+            self.assertIsNotNone(first)
+            try:
+                second = SessionOwnerLease.acquire(directory, "session-two")
+                existing = SessionOwnerLease.read_existing(directory, "session-two")
+                self.assertIsNone(second)
+                self.assertIsNotNone(existing)
+                self.assertEqual(existing.session_id, "session-one")
+                self.assertEqual(existing.pid, first.info.pid)
+            finally:
+                first.release()
 
     def test_working_recovery_does_not_open_a_web_workspace(self):
         from agent.model_catalog import ModelDescriptor
@@ -2112,6 +2152,39 @@ class CLITests(unittest.TestCase):
         )
         self.assertIn("work_quantum_steps = 7", output.getvalue())
 
+    def test_chat_command_opens_the_complete_web_workspace(self):
+        runtime = mock.Mock()
+        console = ConsoleUI(stream=io.StringIO(), color=False)
+        with mock.patch("agent.cli._open_local_web_view") as open_view:
+            self.assertTrue(
+                execute_command(
+                    runtime,
+                    console,
+                    parse_command("/chat"),
+                    SessionPreferences(),
+                )
+            )
+        open_view.assert_called_once_with(runtime, console, "chat")
+
+    def test_ultra_plan_command_stays_in_the_terminal(self):
+        runtime = mock.Mock()
+        runtime.active_goal.return_value = None
+        console = ConsoleUI(stream=io.StringIO(), color=False)
+        preferences = SessionPreferences()
+
+        with mock.patch("agent.cli._open_local_web_view") as open_view:
+            self.assertTrue(
+                execute_command(
+                    runtime,
+                    console,
+                    parse_command("/ultra-plan"),
+                    preferences,
+                )
+            )
+
+        open_view.assert_not_called()
+        self.assertIn("complete plan will appear here", console.stream.getvalue())
+
     def test_invalid_retry_range_and_terminal_control_model_are_rejected(self):
         with mock.patch.dict(
             "os.environ",
@@ -2207,6 +2280,62 @@ class CLITests(unittest.TestCase):
                 )
             )
             run_auto.assert_called_once_with(runtime, console)
+
+    def test_recursive_resume_continues_the_saved_run_to_a_real_boundary(self):
+        output = io.StringIO()
+        console = ConsoleUI(stream=output, color=False)
+        # Recursive execution is an execution-depth property. Its public mode
+        # may still be NORMAL/EXECUTION in a restored terminal session.
+        preferences = SessionPreferences(mode=InteractionMode.NORMAL)
+        goal = SimpleNamespace(
+            status=GoalStatus.REVISING,
+            metadata={"ultra_run_id": "ultra-saved"},
+        )
+        runtime = mock.Mock()
+        runtime.active_goal.return_value = goal
+        runtime.apply_command.return_value = None
+        runtime.sleep_mode_policy.return_value = "off"
+        runtime.intake_questions.return_value = ()
+        runtime.dashboard.return_value = DashboardView(status=GoalStatus.REVISING.value)
+        runtime.interaction_mode.value = "working"
+
+        with mock.patch("agent.cli._run_auto") as run_auto:
+            self.assertTrue(
+                execute_command(
+                    runtime,
+                    console,
+                    parse_command("/resume"),
+                    preferences,
+                )
+            )
+
+        run_auto.assert_called_once_with(runtime, console)
+        self.assertIn("continuing to completion or a real boundary", output.getvalue())
+
+    def test_recursive_engine_result_renders_an_exhausted_recovery_boundary(self):
+        output = io.StringIO()
+        console = ConsoleUI(stream=output, color=False)
+        goal = SimpleNamespace(
+            status=GoalStatus.RECOVERING,
+            metadata={
+                "auto_retryable": False,
+                "waiting_on": "recovery",
+                "retry_reason": "Distinct recovery strategies are exhausted.",
+            },
+        )
+        runtime = mock.Mock()
+        runtime.active_goal.return_value = goal
+        runtime.continue_until_boundary.return_value = SimpleNamespace(
+            run=SimpleNamespace(status="revision_required")
+        )
+        runtime.access_level = "normal"
+
+        result = _run_auto(runtime, console)
+
+        self.assertIsInstance(result, SliceResult)
+        self.assertTrue(result.needs_user)
+        self.assertEqual(result.phase, "paused")
+        self.assertIn("Distinct recovery strategies are exhausted", output.getvalue())
 
     def test_workspace_chooser_creates_next_numbered_workspace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2456,8 +2585,8 @@ class CLITests(unittest.TestCase):
         self.assertIn("npm install package-x", request.message)
         self.assertIn("allow_session", [item.key for item in request.options])
         session_option = next(item for item in request.options if item.key == "allow_session")
-        self.assertEqual(session_option.label, "Always allow dangerous command")
-        self.assertIn("only in the dangerous command group", session_option.description)
+        self.assertEqual(session_option.label, "Always allow this session")
+        self.assertIn("accepted task", session_option.description)
         self.assertIn("/access full", session_option.description)
         primary = [item.key for item in request.options if item.primary]
         self.assertEqual(primary, ["deny"])
@@ -2580,6 +2709,23 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 130)
         checkpoint.assert_called_once_with()
         show_state.assert_not_called()
+
+    def test_terminal_shutdown_ctrl_c_is_caught_at_main_boundary(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), mock.patch(
+            "agent.cli._interactive_setup", side_effect=KeyboardInterrupt()
+        ):
+            code = main(
+                [
+                    "--workspace",
+                    directory,
+                    "--provider",
+                    "ollama",
+                    "--no-color",
+                    "--plain",
+                ]
+            )
+
+        self.assertEqual(code, 130)
 
 
 if __name__ == "__main__":

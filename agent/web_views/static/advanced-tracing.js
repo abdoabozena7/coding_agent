@@ -1,6 +1,16 @@
 (() => {
   "use strict";
 
+  const workspaceParams = new URLSearchParams(location.search);
+  document.documentElement.dataset.embedded = String(workspaceParams.get("embedded") === "1");
+  document.documentElement.dataset.theme = workspaceParams.get("theme") === "light" ? "light" : "dark";
+  document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
+  window.addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.data?.type !== "ga3bad-theme") return;
+    document.documentElement.dataset.theme = event.data.theme === "light" ? "light" : "dark";
+    document.documentElement.style.colorScheme = document.documentElement.dataset.theme;
+  });
+
   const pathParts = location.pathname.split("/").filter(Boolean);
   const sessionId = pathParts[1] || "";
   const apiRoot = `/api/sessions/${encodeURIComponent(sessionId)}/advanced-tracing`;
@@ -16,7 +26,25 @@
     eventSource: null,
     latestSequence: 0,
     copyPayload: null,
+    workspaceActive: true,
   };
+
+  window.addEventListener("message", (event) => {
+    if (event.origin !== location.origin || event.data?.type !== "ga3bad-workspace-visibility") return;
+    const active = Boolean(event.data.active);
+    if (state.workspaceActive === active) return;
+    state.workspaceActive = active;
+    if (!active) {
+      state.eventSource?.close();
+      state.eventSource = null;
+      clearTimeout(state.refreshTimer);
+      return;
+    }
+    loadOverview({ preserveSelection: true })
+      .then(() => renderSection(state.section, { quiet: true }))
+      .then(connectEvents)
+      .catch(showError);
+  });
 
   const $ = (id) => document.getElementById(id);
   const content = $("traceContent");
@@ -488,7 +516,7 @@
   }
 
   function scheduleLiveRefresh() {
-    if (state.overview?.state !== "LIVE") return;
+    if (!state.workspaceActive || state.overview?.state !== "LIVE") return;
     clearTimeout(state.refreshTimer);
     state.refreshTimer = setTimeout(async () => {
       try {
@@ -499,6 +527,7 @@
   }
 
   function connectEvents() {
+    if (!state.workspaceActive) return;
     state.eventSource?.close();
     state.eventSource = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/events?after=${state.latestSequence}&observer=1`);
     state.eventSource.addEventListener("activity", scheduleLiveRefresh);

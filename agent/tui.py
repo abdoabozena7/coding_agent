@@ -89,6 +89,49 @@ def _env_enabled(name: str) -> bool:
     return value is not None and value.strip().lower() not in _FALSE_ENV_VALUES
 
 
+def _is_prompt_toolkit_executor_shutdown(context: Mapping[str, Any]) -> bool:
+    """Identify the benign Windows input callback race during loop teardown.
+
+    ``prompt_toolkit``'s Win32 input watcher can schedule its ``ready``
+    callback after the asyncio default executor has begun shutting down.  The
+    callback then raises ``RuntimeError('Executor shutdown has been called')``
+    even though the application is already exiting normally.  Keep the
+    suppression deliberately narrow: only that exact exception from a
+    prompt-toolkit/Win32 callback is ignored; all other loop errors still use
+    the normal exception handler.
+    """
+
+    exception = context.get("exception")
+    if not isinstance(exception, RuntimeError):
+        return False
+    if str(exception) != "Executor shutdown has been called":
+        return False
+    callback_context = " ".join(
+        str(context.get(key, "")) for key in ("message", "handle", "source_traceback")
+    ).casefold()
+    return "prompt_toolkit" in callback_context or "win32" in callback_context
+
+
+def _install_prompt_toolkit_shutdown_handler() -> None:
+    """Keep a narrow shutdown-race handler active until the event loop closes."""
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def handle_exception(
+        active_loop: asyncio.AbstractEventLoop,
+        context: dict[str, Any],
+    ) -> None:
+        if _is_prompt_toolkit_executor_shutdown(context):
+            return
+        if previous is not None:
+            previous(active_loop, context)
+        else:
+            active_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handle_exception)
+
+
 def _isatty(stream: Any) -> bool:
     """Best-effort TTY detection, including common stream wrappers."""
 
@@ -405,6 +448,7 @@ _STATE_ALIASES = {
     "completed": "success",
     "retry": "warning",
     "retrying": "warning",
+    "recovering": "warning",
     "failed": "error",
     "paused": "idle",
     "waiting": "idle",
@@ -1357,6 +1401,7 @@ class PersistentWorkspaceApp:
         on_exit: Callable[[], bool | None],
         output: TextIO = sys.stdout,
         no_color: bool = False,
+        reduced_motion: bool = False,
         app_input: Any | None = None,
         app_output: Any | None = None,
     ) -> None:
@@ -1368,7 +1413,16 @@ class PersistentWorkspaceApp:
         self.on_exit = on_exit
         self.output = output
         self.no_color = no_color
-        self._animate = not no_color and not _env_enabled("GA3BAD_REDUCED_MOTION")
+        # Windows console hosts can visibly blink when a full-screen renderer
+        # repaints animated frames at 10 Hz. Keep live state updates, but make
+        # the terminal presentation static by default there. An explicit opt-
+        # in restores the animation for users on a renderer that handles it.
+        self._animate = (
+            not no_color
+            and not reduced_motion
+            and not _env_enabled("GA3BAD_REDUCED_MOTION")
+            and (os.name != "nt" or _env_enabled("GA3BAD_TERMINAL_ANIMATION"))
+        )
         self._application: Any | None = None
         self._last_mode = store.snapshot().mode
         self._palette_open = False
@@ -1513,7 +1567,11 @@ class PersistentWorkspaceApp:
             style=_make_style(no_color),
             full_screen=True,
             mouse_support=True,
-            refresh_interval=0.1 if self._animate else 1.0,
+            # Static terminal mode redraws only when state changes. A periodic
+            # repaint is unnecessary and is a common source of Windows-console
+            # flicker during recovery screens.
+            min_redraw_interval=0.08 if os.name == "nt" else None,
+            refresh_interval=0.1 if self._animate else None,
             **kwargs,
         )
         store.subscribe(self.request_redraw)
@@ -3428,7 +3486,17 @@ class PersistentWorkspaceApp:
             return
 
     def run(self) -> None:
-        self._application.run()
+        try:
+            self._application.run(
+                pre_run=_install_prompt_toolkit_shutdown_handler,
+                set_exception_handler=False,
+            )
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # Windows Terminal may deliver Ctrl+C/close as an asyncio
+            # cancellation outside prompt_toolkit's normal key binding. Keep
+            # that shutdown on the same safe-checkpoint path and never leak
+            # asyncio's runner teardown traceback to the terminal.
+            self.on_interrupt()
 
 
 def _welcome_fragments(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class RetryPolicyPayload(BaseModel):
@@ -114,6 +114,29 @@ class PlanRequestPayload(BaseModel):
     request: str = Field(min_length=1, max_length=20_000)
 
 
+class ChatAttachmentPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    filename: str = Field(min_length=1, max_length=255)
+    mime_type: Literal["image/png", "image/jpeg", "image/webp", "image/gif"]
+    data_base64: str = Field(min_length=4, max_length=28_000_000)
+
+
+class ChatRequestPayload(BaseModel):
+    """One route-neutral message from the Codex-style Web composer."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    text: str = Field(default="", max_length=20_000)
+    attachments: list[ChatAttachmentPayload] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def require_content(self) -> "ChatRequestPayload":
+        if not self.text.strip() and not self.attachments:
+            raise ValueError("a chat request requires text or an image attachment")
+        return self
+
+
 class WorkspaceContextPayload(BaseModel):
     """Stable navigation/attention contract for the unified local workspace."""
 
@@ -161,16 +184,25 @@ class WorkspaceActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     action: Literal[
-        "approve_plan", "allow_tool", "allow_tool_session", "deny_tool", "retry", "resume",
+        "approve_plan", "allow_tool", "allow_tool_session", "deny_tool", "retry", "replan", "resume",
         "answer", "pause", "stop", "switch_model",
         "continue_local_model", "reconfigure_protection",
-        "reconfigure_mode", "reconfigure_concurrency",
+        "reconfigure_mode", "reconfigure_concurrency", "reconfigure_access",
     ]
     target_id: str | None = Field(default=None, max_length=200)
     action_fingerprint: str = Field(default="", max_length=256)
     expected_sequence: int | None = Field(default=None, ge=0)
     source: Literal["web", "terminal_fallback"] = "web"
     value: str | None = Field(default=None, max_length=20_000)
+
+
+class ProjectSelectionRequest(BaseModel):
+    """Explicit project source chosen before the prompt can be used."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    source: Literal["recent", "new", "picker"]
+    path: str | None = Field(default=None, max_length=4096)
 
 
 class WorkspaceActionReceipt(BaseModel):
@@ -195,6 +227,7 @@ class ThreadItemPayload(BaseModel):
     type: Literal[
         "user_message", "assistant_message", "workflow_status", "plan",
         "tool_run", "approval", "change_set", "review", "recovery", "completion",
+        "reasoning_cycle",
     ]
     kind: str
     sequence: int = Field(ge=0)

@@ -141,20 +141,16 @@ class DockerSandboxTests(unittest.TestCase):
         self.assertTrue(adapter.requires_approval(True))
         self.assertEqual(self.docker.calls, [])
 
-    def test_full_unavailable_downgrades_and_never_builds_or_starts_docker(self):
+    def test_full_access_is_independent_of_legacy_docker_availability(self):
         self.docker.available = False
 
         selection = select_access_level(AccessLevel.FULL, self.sandbox)
 
         self.assertEqual(selection.requested, AccessLevel.FULL)
-        self.assertEqual(selection.effective, AccessLevel.NORMAL)
-        self.assertTrue(selection.downgraded)
-        self.assertIn("using Normal", selection.reason)
-        self.assertEqual(self.docker.operations(), ["version"])
-        all_arguments = [argument for call in self.docker.calls for argument in call["argv"]]
-        self.assertNotIn("build", all_arguments)
-        self.assertNotIn("start", all_arguments)
-        self.assertNotIn("install", all_arguments)
+        self.assertEqual(selection.effective, AccessLevel.FULL)
+        self.assertFalse(selection.downgraded)
+        self.assertEqual(selection.reason, "")
+        self.assertEqual(self.docker.operations(), [])
 
     def test_setup_is_explicit_versioned_non_root_and_one_time(self):
         config = self.sandbox.setup()
@@ -253,20 +249,22 @@ class DockerSandboxTests(unittest.TestCase):
         rendered = self.sandbox.run("verbose", self.workspace).render()
         self.assertIn("output truncated", rendered)
 
-    def test_ready_full_bypasses_approval_and_routes_through_container(self):
+    def test_ready_full_bypasses_approval_and_preserves_the_host_runner(self):
         self.sandbox.setup()
         adapter = PermissionAdapter(AccessLevel.FULL, self.sandbox)
         self.assertEqual(adapter.access_level, AccessLevel.FULL)
         self.assertFalse(adapter.requires_approval(True))
+        called = []
         result = adapter.run_shell(
             "echo full",
             self.workspace,
-            normal_runner=lambda _command: self.fail("normal runner must not be used"),
+            normal_runner=lambda command: called.append(command) or "host-full",
         )
-        self.assertIn("exit code: 0", result)
-        self.assertEqual(self.docker.operations().count("run"), 1)
+        self.assertEqual(result, "host-full")
+        self.assertEqual(called, ["echo full"])
+        self.assertEqual(self.docker.operations().count("run"), 0)
 
-    def test_corrupt_or_secret_bearing_config_fails_closed(self):
+    def test_corrupt_or_secret_bearing_legacy_config_does_not_control_access(self):
         self.config_path.parent.mkdir(parents=True)
         self.config_path.write_text(
             json.dumps(
@@ -289,7 +287,7 @@ class DockerSandboxTests(unittest.TestCase):
         self.assertIn("unsupported fields", status.reason)
         self.assertEqual(
             select_access_level("full", self.sandbox).effective,
-            AccessLevel.NORMAL,
+            AccessLevel.FULL,
         )
 
     def test_config_parser_rejects_missing_or_root_user(self):

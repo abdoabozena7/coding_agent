@@ -274,6 +274,25 @@ class PersistentWorkspaceSnapshotTests(unittest.TestCase):
         self.assertEqual(app.overlay_kind, "help")
         self.assertIn("command palette", app._overlay_text)
 
+    def test_external_ctrl_c_checkpoints_without_prompt_toolkit_traceback(self):
+        from prompt_toolkit.output import DummyOutput
+
+        interrupted = []
+        app = PersistentWorkspaceApp(
+            WorkspaceUIStore(),
+            on_input=lambda _item: None,
+            on_interrupt=lambda: interrupted.append(True),
+            on_exit=lambda: True,
+            output=io.StringIO(),
+            app_output=DummyOutput(),
+            no_color=True,
+        )
+
+        with mock.patch.object(app._application, "run", side_effect=KeyboardInterrupt):
+            app.run()
+
+        self.assertEqual(interrupted, [True])
+
     def test_question_mark_remains_typeable_inside_a_message(self):
         from prompt_toolkit.input.defaults import create_pipe_input
         from prompt_toolkit.output import DummyOutput
@@ -699,7 +718,8 @@ class PersistentWorkspaceSnapshotTests(unittest.TestCase):
         app._buffer.text = "/"
         self.assertTrue(app._palette_open)
         rendered = "".join(fragment[1] for fragment in app._palette_fragments())
-        self.assertIn("/output", rendered)
+        self.assertIn("/chat", rendered)
+        self.assertNotIn("/output", rendered)
         self.assertNotIn("/sleep", rendered)
         self.assertIn("Commands", rendered)
 

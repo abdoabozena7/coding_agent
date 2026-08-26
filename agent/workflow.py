@@ -201,7 +201,12 @@ class WorkflowStageCheckpointV1:
     semantic_fingerprint: str = ""
     inspection_refs: tuple[str, ...] = ()
     resumable: bool = True
-    version: int = 1
+    recovery_disposition: str = ""
+    failed_models: tuple[str, ...] = ()
+    retry_not_before: float | None = None
+    source_run_id: str = ""
+    auto_resumable: bool = False
+    version: int = 2
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -218,6 +223,11 @@ class WorkflowStageCheckpointV1:
             "semantic_fingerprint": self.semantic_fingerprint,
             "inspection_refs": list(self.inspection_refs),
             "resumable": self.resumable,
+            "recovery_disposition": self.recovery_disposition,
+            "failed_models": list(self.failed_models),
+            "retry_not_before": self.retry_not_before,
+            "source_run_id": self.source_run_id,
+            "auto_resumable": self.auto_resumable,
             "version": self.version,
         }
 
@@ -230,6 +240,7 @@ class WorkflowBoundaryKind(str, Enum):
     PERMISSION_REQUIRED = "permission_required"
     EXECUTION_UNCERTAIN = "execution_uncertain"
     NO_PROGRESS = "no_progress"
+    HARNESS_DEFECT = "harness_defect"
 
 
 def fingerprint(value: Any) -> str:

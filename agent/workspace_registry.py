@@ -23,7 +23,7 @@ def registry_path() -> Path:
     return root / "workspaces.json"
 
 
-def list_recent_workspaces(*, limit: int = 12) -> tuple[dict[str, Any], ...]:
+def list_recent_workspaces(*, limit: int | None = 12) -> tuple[dict[str, Any], ...]:
     path = registry_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -50,7 +50,7 @@ def list_recent_workspaces(*, limit: int = 12) -> tuple[dict[str, Any], ...]:
             -float(value["last_opened"]),
         )
     )
-    return tuple(result[: max(1, int(limit))])
+    return tuple(result if limit is None else result[: max(1, int(limit))])
 
 
 def record_workspace(workspace: str | os.PathLike[str]) -> None:
@@ -59,7 +59,7 @@ def record_workspace(workspace: str | os.PathLike[str]) -> None:
         return
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = list(list_recent_workspaces(limit=50))
+    existing = list(list_recent_workspaces(limit=None))
     normalized = os.path.normcase(str(resolved))
     values = [
         item for item in existing
@@ -73,7 +73,7 @@ def record_workspace(workspace: str | os.PathLike[str]) -> None:
             "last_opened": time.time(),
         },
     )
-    payload = json.dumps({"version": 1, "workspaces": values[:20]}, indent=2, ensure_ascii=False)
+    payload = json.dumps({"version": 1, "workspaces": values}, indent=2, ensure_ascii=False)
     temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     temporary.write_text(payload, encoding="utf-8")
     os.replace(temporary, path)

@@ -397,6 +397,66 @@ class ExecutionToolTests(unittest.TestCase):
             )
             tools.run_tool("stop_preview", {"preview_id": payload["preview_id"]})
 
+    def test_preview_reports_browser_harness_failure_without_blaming_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            screenshot = Path(directory, "preview.png")
+            with (
+                mock.patch.object(
+                    tools.web_preview,
+                    "browser_capability",
+                    return_value={"playwright": True},
+                ),
+                mock.patch(
+                    "playwright.sync_api.sync_playwright",
+                    side_effect=AttributeError(
+                        "PlaywrightContextManager object has no attribute '_playwright'"
+                    ),
+                ) as playwright_start,
+            ):
+                result = tools.web_preview._verify(
+                    "http://127.0.0.1:1/index.html",
+                    screenshot,
+                    0,
+                )
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["failure_kind"], "environment")
+        self.assertIn("PlaywrightContextManager", result["reason"])
+        self.assertEqual(playwright_start.call_count, 2)
+
+    def test_preview_payload_keeps_the_environment_failure_reason(self):
+        with tempfile.TemporaryDirectory() as directory, tools.workspace_context(directory):
+            Path(directory, "index.html").write_text(
+                "<!doctype html><title>safe</title>", encoding="utf-8"
+            )
+            verification = {
+                "status": "failed",
+                "failure_kind": "environment",
+                "reason": "RuntimeError: browser launch crashed",
+                "interaction_targets": [],
+                "console_errors": [],
+                "page_errors": [],
+                "network_errors": [],
+                "screenshot_path": None,
+                "interaction_results": [],
+            }
+            with mock.patch.object(
+                tools.web_preview,
+                "_verify",
+                return_value=verification,
+            ):
+                payload = json.loads(tools.run_tool("preview_html", {
+                    "path": "index.html",
+                    "open_browser": False,
+                    "verify": True,
+                    "settle_ms": 0,
+                }))
+            self.addCleanup(tools.web_preview.shutdown_workspace, directory)
+
+        self.assertEqual(payload["verification"], "failed")
+        self.assertEqual(payload["failure_kind"], "environment")
+        self.assertIn("browser launch crashed", payload["reason"])
+
     def test_preview_runs_typed_interactions_and_records_observed_values(self):
         capability = tools.web_preview.browser_capability()
         if not capability["available"] or not capability["playwright"]:

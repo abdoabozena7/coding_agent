@@ -612,6 +612,27 @@ class AgentProtocolError(UltraError):
     pass
 
 
+class TypedReturnExhaustedError(AgentProtocolError):
+    """A typed stage repeated invalid output through its repair budget."""
+
+    def __init__(
+        self,
+        phase: str,
+        error: BaseException,
+        *,
+        rejected_fingerprints: Sequence[str] = (),
+    ) -> None:
+        self.phase = str(phase)
+        self.validation_error = str(error)
+        self.rejected_fingerprints = tuple(
+            dict.fromkeys(str(item) for item in rejected_fingerprints if str(item))
+        )
+        super().__init__(
+            f"ULTRA foundation/phase {self.phase} failed after three "
+            f"targeted typed-return repairs: {error}"
+        )
+
+
 class ScopeRevisionRequired(UltraError):
     pass
 
@@ -2083,9 +2104,10 @@ class UltraOrchestrator:
                             node_id=node_id,
                         )
                         return abstention
-                    raise AgentProtocolError(
-                        f"ULTRA foundation/phase {phase_value} failed after three "
-                        f"targeted typed-return repairs: {exc}"
+                    raise TypedReturnExhaustedError(
+                        phase_value,
+                        exc,
+                        rejected_fingerprints=tuple(rejected_payload_counts),
                     ) from exc
                 typed_repair_attempts += 1
                 repair_instruction = (
@@ -2327,89 +2349,6 @@ class UltraOrchestrator:
             # semantics. Isolate every model-authored id in the current run
             # namespace and remap exact dependency references with it.
             raw_modules = normalized.get("modules")
-            if isinstance(raw_modules, Sequence) and not isinstance(
-                raw_modules, (str, bytes)
-            ):
-                modules = [
-                    dict(item) for item in raw_modules if isinstance(item, Mapping)
-                ]
-                all_write_paths = {
-                    str(path).strip().replace("\\", "/")
-                    for item in modules
-                    for path in _strings(item.get("write_paths"))
-                    if str(path).strip()
-                }
-                for item in modules:
-                    module_paths = [
-                        str(path).strip().replace("\\", "/")
-                        for path in _strings(item.get("write_paths"))
-                        if str(path).strip()
-                    ]
-                    acceptance = list(_strings(item.get("acceptance_criteria")))
-                    normalized_verification: list[str] = []
-                    for raw_step in _strings(item.get("verification")):
-                        step = raw_step
-                        transport_match = re.match(
-                            r'^preview_html\s+(?:"([^"]+\.html?)"|\'([^\']+\.html?)\'|(\S+\.html?))(?:\s+(.+))?$',
-                            step,
-                            re.IGNORECASE,
-                        )
-                        if transport_match:
-                            target_token = next(
-                                group
-                                for group in transport_match.groups()[:3]
-                                if group is not None
-                            )
-                            scenario = str(transport_match.group(4) or "").strip()
-                            step = f"preview_html {target_token}"
-                            if scenario:
-                                acceptance.append(
-                                    f"Browser verification scenario: {scenario}"
-                                )
-                                actions.append(
-                                    "master_plan separated preview scenario prose from "
-                                    f"literal target {target_token}"
-                                )
-                        normalized_verification.append(step)
-                        preview_match = re.match(
-                            r"^preview_html\s+(.+?)\s*$", step, re.IGNORECASE
-                        )
-                        if preview_match:
-                            target = (
-                                preview_match.group(1)
-                                .strip()
-                                .strip("\"'")
-                                .replace("\\", "/")
-                            )
-                            target_path = PurePosixPath(target)
-                            if (
-                                target
-                                and not target_path.is_absolute()
-                                and ".." not in target_path.parts
-                                and target not in all_write_paths
-                            ):
-                                module_paths.append(target)
-                                all_write_paths.add(target)
-                                actions.append(
-                                    "master_plan bound literal preview target "
-                                    f"{target} to its verification module"
-                                )
-                        if re.match(
-                            r"^(?:npm|pnpm|yarn|bun|npx)\b", step, re.IGNORECASE
-                        ) and not any(
-                            PurePosixPath(path).name == "package.json"
-                            for path in all_write_paths
-                        ):
-                            module_paths.append("package.json")
-                            all_write_paths.add("package.json")
-                            actions.append(
-                                "master_plan bound package.json prerequisite to its package verification module"
-                            )
-                    item["write_paths"] = list(dict.fromkeys(module_paths))
-                    item["verification"] = list(dict.fromkeys(normalized_verification))
-                    item["acceptance_criteria"] = list(dict.fromkeys(acceptance))
-                normalized["modules"] = modules
-                raw_modules = modules
             namespace = str(task.get("protocol_node_namespace", "")).strip()
             if (
                 namespace
@@ -2472,100 +2411,6 @@ class UltraOrchestrator:
             if isinstance(normalized.get("success"), bool):
                 normalized["passed"] = bool(normalized["success"])
                 actions.append(f"{phase}.success normalized to passed")
-            else:
-                contract_metadata = _mapping(_mapping(task.get("contract")).get("metadata"))
-                component_review = bool(contract_metadata.get("component_package_only"))
-                findings = (
-                    *_blocking_finding_strings(normalized.get("issues")),
-                    *_blocking_finding_strings(normalized.get("findings")),
-                )
-                evidence = normalized.get("evidence")
-                test_results = normalized.get("test_results")
-                typed_tests = tuple(
-                    item
-                    for item in (
-                        test_results
-                        if isinstance(test_results, Sequence)
-                        and not isinstance(test_results, (str, bytes))
-                        else ()
-                    )
-                    if isinstance(item, Mapping)
-                )
-                tests_passed = bool(typed_tests) and all(
-                    bool(item.get("passed")) for item in typed_tests
-                )
-                if (
-                    not component_review
-                    and not findings
-                    and (bool(evidence) or tests_passed)
-                ):
-                    normalized["passed"] = True
-                    actions.append(f"{phase}.passed derived from finding-free typed evidence")
-                elif (
-                    phase in {"review", "global_review"}
-                    and not component_review
-                    and not findings
-                    and (
-                        "passed" not in normalized
-                        or normalized.get("passed") is None
-                        or normalized.get("passed") == ""
-                    )
-                ):
-                    # A read-only evaluator that emitted neither a verdict nor
-                    # a blocking finding is unavailable, not a quality pass and
-                    # not a model failure. Mechanical aggregation excludes the
-                    # abstention; other independent reviewers and executable
-                    # gates must still establish completion.
-                    normalized["passed"] = True
-                    normalized["abstained"] = True
-                    actions.append(
-                        f"{phase} stage: reviewer abstained because no typed verdict "
-                        "or blocking finding was returned"
-                    )
-        if phase in {"integrate", "global_integration", "final_evidence"} and not isinstance(
-            normalized.get("success", normalized.get("passed")), bool
-        ):
-            findings = (
-                *_blocking_finding_strings(normalized.get("issues")),
-                *_blocking_finding_strings(normalized.get("findings")),
-            )
-            if (
-                phase == "integrate"
-                and bool(task.get("publish_component_package"))
-                and not findings
-                and bool(task.get("quality_gate_passed", True))
-            ):
-                normalized["success"] = True
-                normalized["passed"] = True
-                normalized["abstained"] = True
-                actions.append(
-                    "integrate publisher abstained because no typed verdict or finding "
-                    "was returned after the authoritative quality gate"
-                )
-            elif (
-                phase == "final_evidence"
-                and not findings
-                and isinstance(task.get("authoritative_operational_evidence"), Mapping)
-                and bool(_mapping(task.get("authoritative_operational_evidence")).get("passed"))
-                and bool(
-                    _mapping(task.get("integration")).get(
-                        "success", _mapping(task.get("integration")).get("passed")
-                    )
-                )
-                and bool(_mapping(task.get("review")).get("passed"))
-            ):
-                authoritative = dict(_mapping(task["authoritative_operational_evidence"]))
-                normalized["success"] = True
-                normalized["passed"] = True
-                normalized["evidence"] = [
-                    *list(normalized.get("evidence", ()) or ()),
-                    authoritative,
-                ]
-                normalized["evaluator_capability"] = "harness_operational_evidence"
-                actions.append(
-                    "final_evidence.success derived from authoritative artifact hashes, "
-                    "executable checks, and accepted global review"
-                )
         if phase == "browser_scenarios":
             raw_modules = normalized.get("modules")
             if not raw_modules:
@@ -2736,568 +2581,6 @@ class UltraOrchestrator:
         # but it must never manufacture an objective, path, component,
         # quality gate, dependency, or product topology. Missing semantic
         # fields are repaired by the same model stage in ``_invoke``.
-        return normalized, tuple(actions)
-        if phase == "goal_spec" and not str(normalized.get("objective", "")).strip():
-            authoritative_prompt = str(task.get("prompt", "")).strip()
-            if authoritative_prompt:
-                normalized["objective"] = authoritative_prompt
-                actions.append("goal_spec.objective restored from authoritative user prompt")
-        if phase == "goal_spec":
-            authoritative_prompt = str(task.get("prompt", "")).strip()
-            prompt_key = authoritative_prompt.casefold()
-            constraints = list(_strings(normalized.get("constraints")))
-            in_scope = list(_strings(normalized.get("in_scope", normalized.get("scope"))))
-            success_criteria = list(_strings(normalized.get("success_criteria")))
-            if (
-                "index.html" in prompt_key
-                and any(term in prompt_key for term in ("single-file", "single file", "self-contained"))
-            ):
-                constraint = (
-                    "All implementation must remain in one workspace-relative index.html; "
-                    "no other local JS, CSS, asset, or build files are allowed."
-                )
-                if constraint not in constraints:
-                    constraints.append(constraint)
-                if "Single workspace-relative index.html artifact" not in in_scope:
-                    in_scope.append("Single workspace-relative index.html artifact")
-                actions.append("goal_spec preserved explicit single-file index.html boundary")
-            if "jsdelivr" in prompt_key and "three" in prompt_key:
-                constraint = (
-                    "Three.js from the explicitly requested jsDelivr CDN is the only allowed "
-                    "external runtime dependency."
-                )
-                if constraint not in constraints:
-                    constraints.append(constraint)
-                actions.append("goal_spec preserved explicit Three.js jsDelivr dependency boundary")
-            if any(term in prompt_key for term in ("browser verification", "screenshot", "visual quality")):
-                criterion = (
-                    "The running artifact passes real browser verification and screenshot-based "
-                    "visual quality review after any refinement."
-                )
-                if criterion not in success_criteria:
-                    success_criteria.append(criterion)
-                actions.append("goal_spec preserved explicit browser visual-quality gate")
-            if constraints:
-                normalized["constraints"] = constraints
-            if in_scope:
-                normalized["in_scope"] = in_scope
-            if success_criteria:
-                normalized["success_criteria"] = success_criteria
-        if phase == "master_plan":
-            goal_spec = _mapping(task.get("goal_spec"))
-            architecture = _mapping(task.get("architecture"))
-            modules = [dict(item) for item in normalized.get("modules", ()) if isinstance(item, Mapping)]
-            restored_from_architecture = not modules
-            if not modules:
-                components = [
-                    dict(item)
-                    for item in architecture.get("components", ())
-                    if isinstance(item, Mapping)
-                ]
-                for index, component in enumerate(components, start=1):
-                    name = str(component.get("name") or component.get("title") or f"Module {index}").strip()
-                    responsibility = str(
-                        component.get("responsibility")
-                        or component.get("objective")
-                        or f"Implement {name}"
-                    ).strip()
-                    component_paths = _explicit_workspace_artifact_paths(
-                        f"{name}\n{responsibility}"
-                    )
-                    modules.append(
-                        {
-                            "id": f"M{index:03d}",
-                            "title": name,
-                            "objective": responsibility,
-                            "acceptance_criteria": [f"{name} satisfies its architecture responsibility: {responsibility}"],
-                            "verification": [f"Execute or inspect {name} against its architecture contract"],
-                            "depends_on": [] if index == 1 else [f"M{index - 1:03d}"],
-                            "write_paths": list(component_paths or ("index.html",)),
-                        }
-                    )
-            if restored_from_architecture and modules:
-                normalized["modules"] = modules
-                normalized["summary"] = str(
-                    normalized.get("summary") or architecture.get("summary") or goal_spec.get("objective")
-                ).strip()
-                normalized["execution_strategy"] = str(
-                    normalized.get("execution_strategy")
-                    or "Implement architecture components sequentially, then run the final quality gate."
-                ).strip()
-                actions.append("master_plan.modules restored from accepted architecture components")
-
-            # Requirements may be distributed across objective, constraints,
-            # scope, and success criteria. Inspect the whole accepted GoalSpec
-            # so a terse weak-model objective cannot erase an explicit QA gate.
-            objective_text = json.dumps(goal_spec, ensure_ascii=False, default=str).casefold()
-            semantic_artifacts = _explicit_workspace_artifact_paths(
-                {
-                    "objective": goal_spec.get("objective"),
-                    "in_scope": goal_spec.get("in_scope", goal_spec.get("scope")),
-                    "success_criteria": goal_spec.get("success_criteria"),
-                }
-            )
-            covered_artifacts = {
-                str(path).replace("\\", "/").removeprefix("./")
-                for module in modules
-                for path in _strings(module.get("write_paths"))
-                if not any(character in str(path) for character in "*?[")
-            }
-            missing_artifacts = [
-                path for path in semantic_artifacts if path not in covered_artifacts
-            ]
-            if missing_artifacts:
-                dependency_ids = [
-                    str(module.get("id") or "").strip()
-                    for module in modules
-                    if str(module.get("id") or "").strip()
-                ]
-                verification = [
-                    f"Verify the required artifact exists and satisfies the accepted semantics: {path}"
-                    for path in missing_artifacts
-                ]
-                if any(path.casefold().startswith("tests/") for path in missing_artifacts):
-                    verification.append(
-                        "Run python -m pytest against the required test artifacts and require exit code 0."
-                    )
-                modules.append(
-                    {
-                        "id": f"M{len(modules) + 1:03d}",
-                        "title": "Required semantic artifacts and verification",
-                        "objective": (
-                            "Create and verify the workspace artifacts explicitly required "
-                            "by the accepted semantic goal: "
-                            + ", ".join(missing_artifacts)
-                        ),
-                        "acceptance_criteria": [
-                            f"The explicitly required artifact is present: {path}"
-                            for path in missing_artifacts
-                        ],
-                        "verification": verification,
-                        "depends_on": dependency_ids,
-                        "write_paths": missing_artifacts,
-                        "metadata": {
-                            "harness_added_for_semantic_coverage": True,
-                        },
-                    }
-                )
-                normalized["modules"] = modules
-                actions.append(
-                    "master_plan added missing explicitly required semantic artifacts: "
-                    + ", ".join(missing_artifacts)
-                )
-            requires_single_index = (
-                "index.html" in objective_text
-                and any(
-                    term in objective_text
-                    for term in (
-                        "single-file",
-                        "single file",
-                        "self-contained",
-                        "single index.html",
-                        "one workspace-relative index.html",
-                        "all code must reside in a single",
-                    )
-                )
-            )
-            if requires_single_index:
-                rewrote_paths = False
-                only_three_cdn = "jsdelivr" in objective_text and "three" in objective_text
-                for item in modules:
-                    current_paths = tuple(str(path) for path in item.get("write_paths", ()) or ())
-                    if current_paths != ("index.html",):
-                        item["write_paths"] = ["index.html"]
-                        rewrote_paths = True
-                    acceptance = list(_strings(item.get("acceptance_criteria")))
-                    single_file_gate = (
-                        "All implementation remains inside index.html; no local JS, CSS, asset, or build files are created."
-                    )
-                    if single_file_gate not in acceptance:
-                        acceptance.append(single_file_gate)
-                    if only_three_cdn:
-                        dependency_gate = (
-                            "The explicitly allowed Three.js jsDelivr CDN is the only external runtime dependency; no other libraries or assets are introduced."
-                        )
-                        if dependency_gate not in acceptance:
-                            acceptance.append(dependency_gate)
-                    item["acceptance_criteria"] = acceptance
-                if only_three_cdn and re.search(r"\b(?:hammer|babylon|phaser|jquery|react|vue)\.?(?:js)?\b", str(normalized.get("summary", "")), re.I):
-                    normalized["summary"] = str(goal_spec.get("objective") or "Implement the approved single-file Three.js game").strip()
-                    actions.append("master_plan summary removed an unapproved external runtime dependency")
-                if rewrote_paths:
-                    actions.append("master_plan write ownership constrained to explicit single index.html artifact")
-                normalized["modules"] = modules
-            if not re.search(r"\b0\.\d+\s*,\s*0\.\d+", objective_text):
-                for item in modules:
-                    acceptance = list(_strings(item.get("acceptance_criteria")))
-                    normalized_acceptance: list[str] = []
-                    replaced_prng_fixture = False
-                    for criterion in acceptance:
-                        key = criterion.casefold()
-                        if (
-                            any(term in key for term in ("prng", "nextfloat", "random sequence"))
-                            and re.search(r"\[\s*0\.\d+", criterion)
-                        ):
-                            replacement = (
-                                "The same explicit PRNG seed produces the same sequence across reloads; "
-                                "no Math.random source is used."
-                            )
-                            if replacement not in normalized_acceptance:
-                                normalized_acceptance.append(replacement)
-                            replaced_prng_fixture = True
-                        else:
-                            normalized_acceptance.append(criterion)
-                    if replaced_prng_fixture:
-                        item["acceptance_criteria"] = normalized_acceptance
-                        actions.append(
-                            "master_plan removed an unrequested brittle PRNG numeric fixture"
-                        )
-                normalized["modules"] = modules
-            requires_browser_qa = any(
-                term in objective_text
-                for term in ("browser", "screenshot", "visual refinement", "visual quality")
-            )
-            dedicated_qa_terms = ("browser qa", "visual qa", "quality gate", "validation gate")
-            has_dedicated_browser_qa = any(
-                any(term in str(item.get("title", "")).casefold() for term in dedicated_qa_terms)
-                for item in modules
-            )
-            if has_dedicated_browser_qa:
-                qa_modules = [
-                    item
-                    for item in modules
-                    if any(term in str(item.get("title", "")).casefold() for term in dedicated_qa_terms)
-                ]
-                implementation_modules = [item for item in modules if item not in qa_modules]
-                qa_ids = {str(item.get("id", "")) for item in qa_modules}
-                for item in implementation_modules:
-                    item["depends_on"] = [
-                        dependency
-                        for dependency in _strings(item.get("depends_on"))
-                        if dependency not in qa_ids
-                    ]
-                if implementation_modules:
-                    last_implementation_id = str(implementation_modules[-1].get("id", ""))
-                    for item in qa_modules:
-                        item["depends_on"] = [last_implementation_id]
-                    modules = [*implementation_modules, *qa_modules]
-                    normalized["modules"] = modules
-                    actions.append("master_plan Browser QA gate ordered after implementation")
-            # A screenshot mentioned inside an implementation module is not an
-            # independent quality gate: weak planners commonly use it as a
-            # checkbox and omit interaction coverage, error evidence, and the
-            # mandatory refine-and-retest loop.
-            if requires_browser_qa and not has_dedicated_browser_qa:
-                bounds = _mapping(task.get("module_bounds"))
-                try:
-                    maximum_modules = max(0, int(bounds.get("maximum", 0) or 0))
-                except (TypeError, ValueError):
-                    maximum_modules = 0
-                if maximum_modules >= 2 and len(modules) >= maximum_modules:
-                    merge_at = maximum_modules - 2
-                    head = modules[:merge_at]
-                    tail = modules[merge_at:]
-                    tail_ids = {str(item.get("id", "")) for item in tail}
-                    merged_id = str(tail[0].get("id") or f"M{merge_at + 1:03d}")
-                    merged_dependencies: list[str] = []
-                    for item in tail:
-                        for dependency in _strings(item.get("depends_on")):
-                            if dependency not in tail_ids and dependency not in merged_dependencies:
-                                merged_dependencies.append(dependency)
-                    merged = {
-                        "id": merged_id,
-                        "title": "Combined gameplay implementation",
-                        "objective": " Integrate these approved responsibilities: " + " | ".join(
-                            str(item.get("objective") or item.get("title") or "implementation")
-                            for item in tail
-                        ),
-                        "acceptance_criteria": list(
-                            dict.fromkeys(
-                                criterion
-                                for item in tail
-                                for criterion in _strings(item.get("acceptance_criteria"))
-                            )
-                        )[:20],
-                        "verification": list(
-                            dict.fromkeys(
-                                step
-                                for item in tail
-                                for step in _strings(item.get("verification"))
-                            )
-                        )[:20],
-                        "depends_on": merged_dependencies,
-                        "write_paths": list(
-                            dict.fromkeys(
-                                path
-                                for item in tail
-                                for path in _strings(item.get("write_paths"))
-                            )
-                        ),
-                        "forbidden_changes": list(
-                            dict.fromkeys(
-                                value
-                                for item in tail
-                                for value in _strings(item.get("forbidden_changes"))
-                            )
-                        ),
-                        "owned_interfaces": list(
-                            dict.fromkeys(
-                                value
-                                for item in tail
-                                for value in _strings(item.get("owned_interfaces"))
-                            )
-                        ),
-                        "metadata": {"coalesced_module_ids": sorted(tail_ids)},
-                    }
-                    modules = [*head, merged]
-                    actions.append(
-                        f"master_plan coalesced {len(tail)} implementation modules to reserve Browser QA capacity"
-                    )
-                qa_id = f"M{len(modules) + 1:03d}"
-                modules.append(
-                    {
-                        "id": qa_id,
-                        "title": "Browser QA and Visual Refinement Gate",
-                        "objective": "Run the real game in a browser, prove gameplay and runtime stability, score visual quality, and refine any below-target candidate.",
-                        "acceptance_criteria": [
-                            "A real 1280x720 screenshot is captured from the running game, never a placeholder.",
-                            "Console and page errors are zero and unexpected network failures are absent or handled by a visible graceful fallback.",
-                            "Primary input, core hazards/collisions, scoring or progress, game-over, and restart are exercised exactly as required by the GoalSpec.",
-                            "Visual hierarchy, depth, contrast, density, legibility, and responsiveness meet the approved quality target.",
-                            "Any below-target visual dimension triggers code refinement and fresh browser verification.",
-                        ],
-                        "verification": [
-                            "Preview index.html at 1280x720 and capture the actual browser screenshot.",
-                            "Inspect console, page, and network evidence and exercise the GoalSpec's complete gameplay lifecycle.",
-                            "Repeat screenshot and runtime verification after every visual refinement mutation.",
-                        ],
-                        "depends_on": [str(modules[-1].get("id"))] if modules else [],
-                        "write_paths": ["index.html"],
-                    }
-                )
-                normalized["modules"] = modules
-                actions.append("master_plan Browser QA gate added from explicit goal requirements")
-
-            namespace = str(task.get("protocol_node_namespace", "")).strip()
-            if namespace and modules:
-                aliases: dict[str, str] = {}
-                for index, module in enumerate(modules, start=1):
-                    raw_id = str(module.get("id", f"M{index:03d}")).strip() or f"M{index:03d}"
-                    aliases[raw_id] = (
-                        raw_id if raw_id.startswith(f"{namespace}.") else f"{namespace}.{raw_id}"
-                    )
-                for index, module in enumerate(modules, start=1):
-                    raw_id = str(module.get("id", f"M{index:03d}")).strip() or f"M{index:03d}"
-                    module["id"] = aliases[raw_id]
-                    dependencies = list(_strings(module.get("depends_on")))
-                    module["depends_on"] = [aliases.get(item, item) for item in dependencies]
-                normalized["modules"] = modules
-                actions.append(f"master_plan node ids isolated in run namespace {namespace}")
-        if phase == InnerPhase.DECOMPOSE.value:
-            parent_contract = _mapping(task.get("contract"))
-            parent_id = str(parent_contract.get("id", "")).strip()
-            parent_title = str(parent_contract.get("title", parent_id or "Parent module")).strip()
-            raw_children = normalized.get("children", ())
-            if isinstance(raw_children, Sequence) and not isinstance(raw_children, (str, bytes)):
-                child_id_aliases: dict[str, str] = {}
-                for index, child in enumerate(raw_children, start=1):
-                    if not isinstance(child, Mapping):
-                        continue
-                    raw_id = str(
-                        child.get("id", f"{parent_id}.{index}" if parent_id else f"child.{index}")
-                    ).strip()
-                    namespaced = (
-                        raw_id
-                        if parent_id and raw_id.startswith(f"{parent_id}.")
-                        else f"{parent_id}.{index}" if parent_id else f"child.{index}"
-                    )
-                    child_id_aliases.setdefault(raw_id, namespaced)
-                repaired_children: list[Any] = []
-                for index, child in enumerate(raw_children, start=1):
-                    if not isinstance(child, Mapping):
-                        repaired_children.append(child)
-                        continue
-                    item = dict(child)
-                    raw_child_id = str(
-                        item.get("id", f"{parent_id}.{index}" if parent_id else f"child.{index}")
-                    ).strip()
-                    child_id = child_id_aliases.get(raw_child_id, raw_child_id)
-                    if child_id != raw_child_id:
-                        item["id"] = child_id
-                        actions.append(
-                            f"decompose child id {raw_child_id} namespaced as {child_id}"
-                        )
-                    dependencies = list(_strings(item.get("depends_on")))
-                    remapped_dependencies = [
-                        child_id_aliases.get(dependency, dependency)
-                        for dependency in dependencies
-                    ]
-                    if remapped_dependencies != dependencies:
-                        item["depends_on"] = remapped_dependencies
-                        actions.append(f"decompose child {child_id} dependencies namespaced")
-                    title = str(item.get("title", item.get("name", ""))).strip()
-                    objective = str(item.get("objective", item.get("description", ""))).strip()
-                    acceptance = list(_strings(item.get("acceptance_criteria")))
-                    verification = list(_strings(item.get("verification")))
-                    hint = str(
-                        item.get("finding")
-                        or item.get("reason")
-                        or item.get("summary")
-                        or item.get("focus")
-                        or ""
-                    ).strip()
-                    if not title:
-                        suffix = hint or child_id
-                        title = f"{parent_title} refinement {index}" if "refinement" in child_id.casefold() else f"{parent_title} subtask {index}"
-                        if hint and hint.casefold() not in title.casefold():
-                            title = f"{title}: {hint[:80]}"
-                        item["title"] = title
-                        actions.append(f"decompose child {child_id} title restored")
-                    if not objective:
-                        objective = hint or (acceptance[0] if acceptance else "") or (verification[0] if verification else "")
-                        if not objective:
-                            objective = f"Advance {parent_title} within the approved contract."
-                        item["objective"] = objective
-                        actions.append(f"decompose child {child_id} objective restored")
-                    if objective and not acceptance:
-                        item["acceptance_criteria"] = [f"Child outcome is implemented: {objective}"]
-                        actions.append(f"decompose child {child_id} acceptance restored")
-                    if objective and not verification:
-                        item["verification"] = [f"Execute or inspect the child outcome against its objective: {objective}"]
-                        actions.append(f"decompose child {child_id} verification restored")
-                    repaired_children.append(item)
-                normalized["children"] = repaired_children
-        if phase in {"review", "test", "global_review"} and not isinstance(
-            normalized.get("passed"), bool
-        ):
-            metadata = (
-                dict(task.get("contract", {}).get("metadata", {}))
-                if isinstance(task.get("contract"), Mapping)
-                and isinstance(task.get("contract", {}).get("metadata"), Mapping)
-                else {}
-            )
-            component_review = bool(metadata.get("component_package_only"))
-            if component_review and isinstance(normalized.get("success"), bool):
-                normalized["passed"] = bool(normalized["success"])
-                actions.append(
-                    f"{phase}.passed derived from explicit component success verdict"
-                )
-            else:
-                findings = (
-                    *_blocking_finding_strings(normalized.get("issues")),
-                    *_blocking_finding_strings(normalized.get("findings")),
-                )
-                evidence = normalized.get("evidence")
-                test_results = normalized.get("test_results")
-                typed_tests = tuple(
-                    item
-                    for item in (
-                        test_results
-                        if isinstance(test_results, Sequence)
-                        and not isinstance(test_results, (str, bytes))
-                        else ()
-                    )
-                    if isinstance(item, Mapping)
-                )
-                tests_observably_passed = bool(typed_tests) and all(
-                    bool(item.get("passed")) for item in typed_tests
-                )
-                evidence_backed_clear = bool(evidence) or tests_observably_passed
-                if not findings and evidence_backed_clear:
-                    # A clean-context reviewer occasionally omits the redundant
-                    # boolean while still returning typed evidence and no
-                    # finding. Preserve that observable verdict; never infer a
-                    # pass from prose or an empty payload.
-                    normalized["passed"] = True
-                    actions.append(
-                        (
-                            f"{phase}.passed derived from finding-free typed "
-                            "component evidence"
-                            if component_review
-                            else (
-                                f"{phase}.passed derived from finding-free "
-                                "typed evidence"
-                            )
-                        )
-                    )
-                elif not component_review and not findings:
-                    normalized["passed"] = True
-                    normalized["abstained"] = True
-                    actions.append(
-                        f"{phase} stage: reviewer abstained because no typed verdict "
-                        "or finding was returned"
-                    )
-                else:
-                    # Missing verdicts are never interpreted as success without
-                    # typed component evidence. False routes the result through
-                    # the bounded remediation loop instead of crashing.
-                    normalized["passed"] = False
-                    actions.append(
-                        f"{phase}.passed defaulted to false for safe remediation"
-                    )
-        if phase in {"integrate", "global_integration", "final_evidence"} and not isinstance(
-            normalized.get("success", normalized.get("passed")), bool
-        ):
-            integration_findings = (
-                *_blocking_finding_strings(normalized.get("issues")),
-                *_blocking_finding_strings(normalized.get("findings")),
-            )
-            if (
-                phase == "integrate"
-                and bool(task.get("publish_component_package"))
-                and not integration_findings
-            ):
-                # The local integrator packages a candidate that has already
-                # passed the independent quality gate. A weak provider may
-                # return useful prose but omit the redundant publication
-                # boolean. Record evaluator unavailability instead of
-                # inventing a rejection. Global integration/final evidence
-                # remain strict, and any explicit finding still fails.
-                normalized["success"] = True
-                normalized["passed"] = True
-                normalized["abstained"] = True
-                actions.append(
-                    "integrate publisher abstained because no typed verdict "
-                    "or finding was returned"
-                )
-            elif (
-                phase == "final_evidence"
-                and not integration_findings
-                and isinstance(task.get("authoritative_operational_evidence"), Mapping)
-                and bool(
-                    dict(task["authoritative_operational_evidence"]).get("passed")
-                )
-                and bool(
-                    _mapping(task.get("integration")).get(
-                        "success",
-                        _mapping(task.get("integration")).get("passed"),
-                    )
-                )
-                and bool(_mapping(task.get("review")).get("passed"))
-            ):
-                # The evaluator omitted its redundant boolean, but the
-                # harness has exact artifact hashes, executable receipts, and
-                # successful integration/review verdicts. This derives only
-                # the operational completion bit; it does not invent product
-                # semantics or subjective quality.
-                authoritative = dict(task["authoritative_operational_evidence"])
-                normalized["success"] = True
-                normalized["passed"] = True
-                normalized["evidence"] = [
-                    *list(normalized.get("evidence", ()) or ()),
-                    authoritative,
-                ]
-                normalized["evaluator_capability"] = "harness_operational_evidence"
-                actions.append(
-                    "final_evidence.success derived from authoritative artifact "
-                    "hashes, executable checks, and accepted global review"
-                )
-            else:
-                normalized["success"] = False
-                normalized["passed"] = False
-                actions.append(
-                    f"{phase}.success defaulted to false for safe remediation"
-                )
         return normalized, tuple(actions)
 
     @staticmethod
@@ -3652,6 +2935,7 @@ class UltraOrchestrator:
         candidate_count = 2
         candidate_specs: list[ArchitectureSpecV1] = []
         candidate_payloads: list[Mapping[str, Any]] = []
+        candidate_errors: list[AgentProtocolError] = []
         for candidate_index in range(1, candidate_count + 1):
             try:
                 architecture_response = self._invoke(
@@ -3672,20 +2956,28 @@ class UltraOrchestrator:
                     },
                 )
             except AgentProtocolError as exc:
-                if not candidate_specs:
-                    raise
+                candidate_errors.append(exc)
                 self.events.publish(
                     "ultra.architecture_candidate_abstained",
-                    "Optional architecture candidate exhausted its transport budget; preserving the valid candidate.",
+                    (
+                        "Architecture candidate exhausted its typed-return budget; "
+                        "continuing with the independent candidate."
+                    ),
                     run_id=self.run_state.id,
                     candidate_index=candidate_index,
                     accepted_candidates=len(candidate_specs),
                     error=redact_text(str(exc), 800),
                 )
-                break
+                continue
             candidate = ArchitectureSpecV1.from_mapping(architecture_response.payload)
             candidate_specs.append(candidate)
             candidate_payloads.append(asdict(candidate))
+        if not candidate_specs:
+            # Every independent candidate was malformed after its own bounded
+            # targeted repairs. Preserve the typed failure and let the durable
+            # foundation checkpoint/failover controller own the next attempt;
+            # never invent architecture semantics in the harness.
+            raise candidate_errors[-1]
         compact_candidates = [
             self._compact_architecture_for_model(candidate)
             for candidate in candidate_specs
@@ -3748,6 +3040,218 @@ class UltraOrchestrator:
         )
         return self._finish_master_plan(prompt)
 
+    @staticmethod
+    def _deterministic_foundation_paths(
+        goal_spec: GoalSpecV1,
+        prompt: str,
+        approved_write_paths: Sequence[str],
+        project_entrypoints: Sequence[str] = (),
+    ) -> tuple[str, ...]:
+        """Resolve only authority-backed artifact paths for plan recovery."""
+
+        approved = tuple(
+            dict.fromkeys(
+                normalize_contract_path(str(path))
+                for path in approved_write_paths
+                if str(path).strip()
+            )
+        )
+        if approved:
+            return approved
+        semantic_paths = _explicit_workspace_artifact_paths(
+            {
+                "objective": goal_spec.objective,
+                "success_criteria": goal_spec.success_criteria,
+                "constraints": goal_spec.constraints,
+                "in_scope": goal_spec.in_scope,
+                "prompt": prompt,
+            }
+        )
+        library_names = {
+            "three.js",
+            "react.js",
+            "vue.js",
+            "next.js",
+            "node.js",
+            "express.js",
+            "d3.js",
+            "chart.js",
+        }
+        semantic_paths = tuple(
+            path
+            for path in semantic_paths
+            if "/" in path or path.casefold() not in library_names
+        )
+        if semantic_paths:
+            return tuple(normalize_contract_path(path) for path in semantic_paths)
+        pinned = tuple(
+            dict.fromkeys(
+                normalize_contract_path(str(path))
+                for path in project_entrypoints
+                if str(path).strip()
+            )
+        )
+        if pinned:
+            return pinned
+        single_file_authority = " ".join(
+            (
+                goal_spec.objective,
+                *goal_spec.constraints,
+                *goal_spec.in_scope,
+                prompt,
+            )
+        ).casefold()
+        explicitly_single_html = (
+            ("html" in single_file_authority or ".html" in single_file_authority)
+            and bool(
+                re.search(
+                    r"\b(?:single[- ]?file|one\s+(?:self[- ]contained\s+)?(?:\.html|html)|"
+                    r"entire\b[^.]{0,100}\bone\s+(?:\.html|html))\b",
+                    single_file_authority,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        return ("index.html",) if explicitly_single_html else ()
+
+    @staticmethod
+    def _deterministic_artifact_verification(paths: Sequence[str]) -> tuple[str, ...]:
+        """Choose concrete, capability-backed checks without inventing product tests."""
+
+        checks: list[str] = []
+        for path in paths:
+            suffix = PurePosixPath(path).suffix.casefold()
+            if suffix in {".html", ".htm"}:
+                check = f"preview_html {path}"
+            elif suffix == ".py":
+                check = f"python -m py_compile {path}"
+            elif suffix in {".js", ".mjs", ".cjs"}:
+                check = f"node --check {path}"
+            elif suffix == ".json":
+                check = f"python -m json.tool {path}"
+            else:
+                check = f"Inspect the governed artifact against the accepted contract: {path}"
+            if check not in checks:
+                checks.append(check)
+        return tuple(checks)
+
+    def _deterministic_master_plan_from_accepted_foundation(
+        self,
+        prompt: str,
+        failure: TypedReturnExhaustedError,
+    ) -> MasterPlanV1 | None:
+        """Build the smallest executable plan from already accepted contracts.
+
+        This is intentionally separate from transport normalization. It runs
+        only after the planner exhausted its typed-return repairs and never
+        broadens the accepted effect or artifact authority.
+        """
+
+        assert self.run_state and self.goal_spec and self.architecture
+        approved_paths = tuple(
+            str(item)
+            for item in self.run_state.config_snapshot.get("approved_write_paths", ())
+            if str(item).strip()
+        )
+        raw_entrypoints = (
+            self.run_state.config_snapshot.get("project_entrypoints")
+            or self.run_state.config_snapshot.get("pinned_entrypoints")
+            or self.run_state.config_snapshot.get("project_entrypoint")
+            or self.run_state.config_snapshot.get("pinned_entrypoint")
+            or ()
+        )
+        project_entrypoints = (
+            (str(raw_entrypoints),)
+            if isinstance(raw_entrypoints, str)
+            else tuple(str(item) for item in raw_entrypoints)
+        )
+        paths = self._deterministic_foundation_paths(
+            self.goal_spec,
+            prompt,
+            approved_paths,
+            project_entrypoints,
+        )
+        requested_effects = {
+            str(item).strip().casefold()
+            for item in self.run_state.config_snapshot.get(
+                "accepted_requested_effects", ()
+            )
+            if str(item).strip()
+        }
+        if not paths:
+            self.events.publish(
+                "ultra.master_plan_deterministic_recovery_deferred",
+                "Accepted semantics do not identify an authority-backed artifact path; continuing model recovery.",
+                run_id=self.run_state.id,
+                rejected_fingerprints=list(failure.rejected_fingerprints),
+                workspace_mutated=False,
+            )
+            return None
+        interfaces = tuple(
+            str(item.get("name") or item.get("contract") or "").strip()
+            for item in self.architecture.interfaces
+            if isinstance(item, Mapping)
+            and str(item.get("name") or item.get("contract") or "").strip()
+        )
+        components = tuple(
+            dict(item)
+            for item in self.architecture.components
+            if isinstance(item, Mapping)
+        )
+        constraints = tuple(
+            dict.fromkeys((*self.goal_spec.constraints, *self.architecture.invariants))
+        )
+        acceptance = tuple(
+            dict.fromkeys((*self.goal_spec.success_criteria, *constraints))
+        )
+        namespace = f"r{self.run_state.id[-12:]}"
+        module = TaskContractV1(
+            id=f"{namespace}.M001",
+            title="Deliver the accepted outcome",
+            objective=self.goal_spec.objective,
+            acceptance_criteria=acceptance,
+            verification=self._deterministic_artifact_verification(paths),
+            write_paths=paths,
+            forbidden_changes=self.goal_spec.out_of_scope,
+            owned_interfaces=interfaces,
+            metadata={
+                "deterministic_contract_recovery": True,
+                "accepted_architecture_summary": self.architecture.summary,
+                "accepted_components": list(components),
+                "accepted_constraints": list(constraints),
+                "source_failure_fingerprints": list(
+                    failure.rejected_fingerprints
+                ),
+            },
+        )
+        recovered = MasterPlanV1(
+            summary=self.architecture.summary or self.goal_spec.objective,
+            modules=(module,),
+            milestones=(
+                {
+                    "title": "Accepted outcome implemented and verified",
+                    "kind": "foundation_recovery",
+                },
+            ),
+            execution_strategy=(
+                "Execute the accepted artifact contract without semantic replay or scope "
+                "expansion. Recursively decompose only where the accepted architecture has "
+                "an independently implementable boundary."
+            ),
+        )
+        self.events.publish(
+            "ultra.master_plan_deterministically_recovered",
+            "Recovered the master plan from the accepted GoalSpec and Architecture without replaying semantics.",
+            run_id=self.run_state.id,
+            plan_fingerprint=recovered.fingerprint,
+            goal_fingerprint=_fingerprint(asdict(self.goal_spec)),
+            architecture_fingerprint=_fingerprint(asdict(self.architecture)),
+            rejected_fingerprints=list(failure.rejected_fingerprints),
+            write_paths=list(paths),
+            workspace_mutated=False,
+        )
+        return recovered
+
     def _finish_master_plan(self, prompt: str) -> MasterPlanV1:
         """Build only the approval-bound plan from accepted semantics.
 
@@ -3769,48 +3273,56 @@ class UltraOrchestrator:
         applicability_issues: tuple[str, ...] = ()
         proposed: MasterPlanV1 | None = None
         for plan_attempt in range(1, 4):
-            plan_response = self._invoke(
-                AgentRole.PLANNER,
-                "master_plan",
-                task={
-                    "goal_spec": self._compact_goal_for_model(self.goal_spec),
-                    "architecture": self._compact_architecture_for_model(
-                        self.architecture
-                    ),
-                    "module_bounds": {
-                        "maximum": self.config.max_top_modules,
+            try:
+                plan_response = self._invoke(
+                    AgentRole.PLANNER,
+                    "master_plan",
+                    task={
+                        "goal_spec": self._compact_goal_for_model(self.goal_spec),
+                        "architecture": self._compact_architecture_for_model(
+                            self.architecture
+                        ),
+                        "module_bounds": {
+                            "maximum": self.config.max_top_modules,
+                        },
+                        "accepted_requested_effects": list(requested_effects),
+                        "approved_write_paths": list(
+                            self.run_state.config_snapshot.get(
+                                "approved_write_paths", ()
+                            )
+                        ),
+                        "applicability_repair": list(applicability_issues),
+                        "instruction": (
+                            "Every requested runtime/preview effect must have a concrete, "
+                            "directly executable verification entry and every prerequisite "
+                            "configuration or entry artifact must appear in write_paths. "
+                            "Do not write vague phrases such as 'run tests'. For a repair "
+                            "revision, every write path and verifier target must exactly reuse "
+                            "an approved_write_paths value; never emit placeholder paths. "
+                            "When acceptance requires clicks, typing, keyboard input, submit, "
+                            "selection, or drag behavior, add metadata.browser_scenarios with "
+                            "typed steps and observable assertions for preview_html."
+                        ),
                     },
-                    "accepted_requested_effects": list(requested_effects),
-                    "approved_write_paths": list(
-                        self.run_state.config_snapshot.get(
-                            "approved_write_paths", ()
-                        )
-                    ),
-                    "applicability_repair": list(applicability_issues),
-                    "instruction": (
-                        "Every requested runtime/preview effect must have a concrete, "
-                        "directly executable verification entry and every prerequisite "
-                        "configuration or entry artifact must appear in write_paths. "
-                        "Do not write vague phrases such as 'run tests'. For a repair "
-                        "revision, every write path and verifier target must exactly reuse "
-                        "an approved_write_paths value; never emit placeholder paths. "
-                        "When acceptance requires clicks, typing, keyboard input, submit, "
-                        "selection, or drag behavior, add metadata.browser_scenarios with "
-                        "typed steps and observable assertions for preview_html."
-                    ),
-                },
-                context={
-                    "prompt": prompt,
-                    "cross_run_project_lessons": self._foundation_project_lessons(
-                        f"{prompt} {self.architecture.summary}",
-                        "master_plan",
-                    ),
-                },
-            )
-            proposed = _bind_explicit_browser_scenarios(
-                MasterPlanV1.from_mapping(plan_response.payload),
-                prompt,
-            )
+                    context={
+                        "prompt": prompt,
+                        "cross_run_project_lessons": self._foundation_project_lessons(
+                            f"{prompt} {self.architecture.summary}",
+                            "master_plan",
+                        ),
+                    },
+                )
+                proposed = _bind_explicit_browser_scenarios(
+                    MasterPlanV1.from_mapping(plan_response.payload),
+                    prompt,
+                )
+            except TypedReturnExhaustedError as exc:
+                proposed = self._deterministic_master_plan_from_accepted_foundation(
+                    prompt,
+                    exc,
+                )
+                if proposed is None:
+                    raise
             applicability_issues = self._master_plan_applicability_issues(
                 proposed,
                 requested_effects=requested_effects,
@@ -4311,6 +3823,14 @@ class UltraOrchestrator:
                         ).hexdigest(),
                         "resumable": True,
                         "fallback_used": False,
+                        "recovery_disposition": "retry_same_stage",
+                        "failed_models": [
+                            str(self.model_snapshot.get("model") or "")
+                        ],
+                        "retry_not_before": None,
+                        "source_run_id": self.run_state.id,
+                        "auto_resumable": True,
+                        "version": 2,
                     },
                 }
             )
@@ -4320,12 +3840,15 @@ class UltraOrchestrator:
             )
             self.events.publish(
                 "ultra.foundation_boundary",
-                "Recursive planning paused at its saved typed-return checkpoint; no semantic fallback was generated.",
+                "Recursive planning saved its typed-return checkpoint and scheduled stage-local recovery.",
                 run_id=self.run_state.id,
                 stage=failed_phase.value,
                 boundary_kind="contract_incompatibility",
                 error=redact_text(str(exc), 1_000),
                 resumable=True,
+                auto_resumable=True,
+                recovery_disposition="retry_same_stage",
+                continues=True,
             )
             raise
         except Exception:
@@ -6067,7 +5590,10 @@ class UltraOrchestrator:
         success = response.payload.get("success")
         if isinstance(success, bool):
             return success
-        return True
+        # Missing or malformed verdicts are never success.  The typed repair
+        # and recovery paths decide what to try next; this helper must not
+        # manufacture a positive semantic outcome from an empty payload.
+        return False
 
     @staticmethod
     def _findings(*responses: AgentResponse) -> tuple[str, ...]:

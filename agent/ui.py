@@ -20,7 +20,12 @@ try:
     from .config import InteractionMode
     from .events import UIEvent
     from .safety import redact_data, redact_text
-    from .tui import ChoiceItem, select_horizontal_action, terminal_supports_unicode
+    from .tui import (
+        ChoiceItem,
+        _install_prompt_toolkit_shutdown_handler,
+        select_horizontal_action,
+        terminal_supports_unicode,
+    )
     from .tui_commands import (
         ALL_SLASH_COMMANDS,
         CODEX_SLASH_COMMANDS,
@@ -40,7 +45,12 @@ except ImportError:  # direct ``python agent/main.py`` compatibility
     from config import InteractionMode  # type: ignore
     from events import UIEvent  # type: ignore
     from safety import redact_data, redact_text  # type: ignore
-    from tui import ChoiceItem, select_horizontal_action, terminal_supports_unicode  # type: ignore
+    from tui import (  # type: ignore
+        ChoiceItem,
+        _install_prompt_toolkit_shutdown_handler,
+        select_horizontal_action,
+        terminal_supports_unicode,
+    )
     from tui_commands import (  # type: ignore
         ALL_SLASH_COMMANDS,
         CODEX_SLASH_COMMANDS,
@@ -845,7 +855,7 @@ def render_dashboard(view: DashboardView, width: int | None = None) -> str:
     for item in (view.activity[-4:] or ["Ready."]):
         lines.append("|" + _fit(f" {item}", inner) + "|")
     lines.append(rule)
-    commands = " /ultra-plan  /live  /output  /show-diff  /advanced-tracing  /settings  /pause  /resume  /stop  /undo  /help  /quit"
+    commands = " /chat  /ultra-plan  /live  /show-diff  /advanced-tracing  /settings  /pause  /resume  /stop  /undo  /help  /quit"
     lines.append("|" + _fit(commands, inner) + "|")
     lines.append("+" + "-" * inner + "+")
     return "\n".join(lines)
@@ -1019,20 +1029,20 @@ def render_plan(view: DashboardView, width: int | None = None) -> str:
         render_tasks(view.tasks)
     lines.append("-" * width)
     lines.append(
-        "Use /ultra-plan to review, revise, and apply the exact plan in Plan Studio"
+        "Use /ultra-plan to review the exact plan here; /chat opens the optional Web workspace"
         if not execution_started
-        else "Use /live for simple progress or /advanced-tracing for the complete trace"
+        else "Use /chat for the complete workspace, /live for progress, or /advanced-tracing for the complete trace"
     )
     return "\n".join(lines).rstrip()
 
 
 HELP_TEXT = """\
 Slash commands
-  /ultra-plan         open the explicit Ultra Plan workspace
+  /chat               open the complete Codex-style Web workspace
+  /ultra-plan         show the explicit plan and review it in this terminal
   /live               open the simple read-only workflow view
-  /output             open the latest finished task result
   /show-diff          open the simple live workflow diff
-  /advanced-tracing   open the standalone developer trace
+  /advanced-tracing   open Advanced Tracing inside the unified Web workspace
   /access [LEVEL]     use Normal, or Full access with unattended continuation
   /settings           open runtime, provider, project, terminal, and diagnostics settings
   /pause              pause active work at a saved boundary
@@ -1954,7 +1964,7 @@ class ConsoleUI:
                 "waiting_for_process": ("building", "Waiting for process", True),
                 "starting": ("building", "Starting execution", True),
                 "working": ("building", "Working on the project", True),
-                "retrying": ("paused", "Retry required", False),
+                "retrying": ("checking", "Recovering the saved stage", True),
                 "paused": ("paused", "Workflow paused", False),
                 "reviewing": ("checking", "Checking the result", True),
                 "completed": ("done", "Done", False),
@@ -1976,7 +1986,9 @@ class ConsoleUI:
                 stage, summary, running = "checking", "Checking the result", True
             elif status in {"completed", "complete", "done"}:
                 stage, summary, running = "done", "Done", False
-            elif status in {"paused", "recovering"}:
+            elif status == "recovering":
+                stage, summary, running = "checking", "Recovering the saved stage", True
+            elif status == "paused":
                 stage, summary, running = "paused", "Waiting safely", False
             else:
                 stage, summary, running = "building", "Working on the project", True
@@ -2962,6 +2974,8 @@ class ConsoleUI:
                             complete_style=CompleteStyle.COLUMN,
                             placeholder=placeholder,
                             reserve_space_for_menu=12,
+                            pre_run=_install_prompt_toolkit_shutdown_handler,
+                            set_exception_handler=False,
                         )
                 else:
                     value = self._prompt_session.prompt(
@@ -2970,6 +2984,8 @@ class ConsoleUI:
                         bottom_toolbar=styled_footer if self.color else footer,
                         complete_style=CompleteStyle.COLUMN,
                         placeholder=placeholder,
+                        pre_run=_install_prompt_toolkit_shutdown_handler,
+                        set_exception_handler=False,
                     )
             finally:
                 self._composer_active = False
