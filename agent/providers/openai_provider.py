@@ -167,9 +167,10 @@ class OpenAIProvider:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        request["reasoning_effort"] = self.reasoning_effort
+        if self.model.startswith(("o1", "o3", "gpt-5")) and self.reasoning_effort and self.reasoning_effort.casefold() not in {"off", "none", "false"}:
+            request["reasoning_effort"] = self.reasoning_effort
         if policy is not None:
-            if policy.reasoning_effort:
+            if policy.reasoning_effort and self.model.startswith(("o1", "o3", "gpt-5")):
                 request["reasoning_effort"] = policy.reasoning_effort
             if policy.max_output_tokens is not None:
                 request["max_completion_tokens"] = int(policy.max_output_tokens)
